@@ -22,6 +22,8 @@ bool g_bSDKHook_OnTakeDamage[MAXPLAYERS + 1] =  { false, ... };
 
 /* Round Checking Booleans */
 bool g_bRoundEnd;
+bool g_bSkipRestartRound;
+bool g_bUnloading;              // the plugin is being unloaded: the modes only clean up, no gameplay
 
 /* COLORS VARIABLES */
 int g_ColorCyan[4] =  {0, 255, 255, 255}; // cyan
@@ -35,6 +37,7 @@ int g_iLaserBeam = -1;
 /* Library Checking Booleans */
 bool g_bPlugin_DynamicChannels = false;
 bool g_bMotherZombie = false;
+bool g_bInfectionIsMother = false;     // the infection being forwarded is a mother infection
 
 /* HUD HANDLER */
 Handle g_hHudMsg = null;
@@ -45,6 +48,7 @@ int g_iCounter = 0;
 /* GLOBAL CONVARS */
 ConVar g_cvHUDChannel;
 int g_iPreviousModeIndex[MAXPLAYERS+1];
+int g_iMenuCategory[MAXPLAYERS+1] = { -1, ... };
 int g_iNetPropAmmoIndex = -1;
 
 /* SDKCall Handles */
@@ -59,14 +63,14 @@ Handle g_hSwitchSDKCall;
 #define FFADE_PURGE    (0x0010) // Purges all other fades, replacing them with this one
 
 /* Mode Management structs */
-#define MAX_MODES_NUM 32
-#define MAX_CVARS_NUM 10
+#define MAX_MODES_NUM 64
+#define MAX_CVARS_NUM 12
 
-ModeInfo g_ModesInfo[MAX_MODES_NUM];
 int g_iLastModeIndex;
 
 /* ConVars Section */
 KeyValues g_hKV;
+bool g_bCvarConfigBroken;       // ConVars.cfg is there but couldn't be read: don't overwrite it
 
 #define FUNMODES_CVAR_CONFIG "addons/sourcemod/configs/FunModes/ConVars.cfg"
 
@@ -112,7 +116,7 @@ enum struct FM_ConVar
 	char defaultValue[128];
 	char description[128];
 
-	char values[32];
+	char values[64];
 	ConVarType type;
 
 	char currentValue[128];
@@ -129,17 +133,7 @@ enum struct FM_ConVar
 	void OnChange(const char[] oldVal)
 	{
 		if (g_hKV && !this.autoChange)
-		{
-			char key[5];
-			IntToString(this.GetPos(), key, sizeof(key));
-
-			if (g_hKV.JumpToKey(key))
-			{
-				g_hKV.SetString("currentValue", this.currentValue);
-				g_hKV.Rewind();
-				g_hKV.ExportToFile(FUNMODES_CVAR_CONFIG);
-			}
-		}
+			FunModes_SaveCvar(this);
 
 		if (this.hookFunc == INVALID_FUNCTION)
 			return;
@@ -157,10 +151,7 @@ enum struct FM_ConVar
 
 	int GetPos()
 	{
-		int pos = 0;
-		for (int i = this.modeIndex - 1; i >= 0; i--)
-			pos += g_ModesInfo[i].GetCvarsCount();
-
+		int pos = FunModes_GetCvarsCountBeforeMode(this.modeIndex);
 		pos += this.cvarIndex;
 		return pos;
 	}
@@ -265,7 +256,35 @@ enum WeaponAmmoGrenadeType
 /* Modes Forwards Include */
 #include "Forwards.sp"
 
-enum struct ModeInfo 
+/* Modes Categories, used to group the modes in the main menu */
+enum FM_Category
+{
+	FM_CAT_SURVIVAL = 0,
+	FM_CAT_WEAPONS,
+	FM_CAT_HAZARDS,
+	FM_CAT_WEATHER,
+	FM_CAT_CHAOS,
+	FM_CAT_GAMES,
+	FM_CAT_ZOMBIES,
+	FM_CAT_COUNT,
+
+	/* Not in a category: shown directly in the main menu */
+	FM_CAT_MAIN
+};
+
+char g_sCategoryNames[FM_CAT_COUNT][] =
+{
+	"FunModes_CategorySurvival",
+	"FunModes_CategoryWeapons",
+	"FunModes_CategoryHazards",
+	"FunModes_CategoryWeather",
+	"FunModes_CategoryChaos",
+	"FunModes_CategoryGames",
+	"FunModes_CategoryZombies"
+};
+
+/* Modes Section */
+enum struct ModeInfo
 {
 	int index;
 	char name[32];
@@ -273,6 +292,14 @@ enum struct ModeInfo
 	FM_ConVar cvars[MAX_CVARS_NUM];
 	bool isOn;
 	int enableIndex;
+
+	FM_Category category;
+
+	/* Whether the Event Roulette can pick this mode (can be changed in game) */
+	bool roulette;
+
+	/* The mode was turned on by the Event Roulette, so it will turn it off again */
+	bool byRoulette;
 
 	FM_Forwards forwards;
 
@@ -291,6 +318,17 @@ enum struct ModeInfo
 	}
 }
 
+ModeInfo g_ModesInfo[MAX_MODES_NUM];
+
+int FunModes_GetCvarsCountBeforeMode(int modeIndex)
+{
+	int count;
+	for (int i = modeIndex - 1; i >= 0; i--)
+		count += g_ModesInfo[i].GetCvarsCount();
+
+	return count;
+}
+
 /*
 * Declares a FunModes cvar related to the current mode the compiler is reading.
 *
@@ -302,14 +340,24 @@ enum struct ModeInfo
 * @param %6		Cvar's value type.
 */
 #define DECLARE_FM_CVAR(%1,%2,%3,%4,%5,%6) \
-		THIS_MODE_INFO.cvars[%1].modeIndex = THIS_MODE_INDEX; \
-		THIS_MODE_INFO.cvars[%1].cvarIndex = %1; \
-		THIS_MODE_INFO.cvars[%1].name = %2; \
-		THIS_MODE_INFO.cvars[%1].defaultValue = %3; \
-		THIS_MODE_INFO.cvars[%1].currentValue = %3; \
-		THIS_MODE_INFO.cvars[%1].description = %4; \
-		THIS_MODE_INFO.cvars[%1].values = %5; \
-		THIS_MODE_INFO.cvars[%1].type = %6
+		FunModes_DeclareCvar(THIS_MODE_INDEX, %1, %2, %3, %4, %5, %6)
+
+/*
+* Kept as a function rather than inlined in the macro: every mode declares its cvars
+* in OnPluginStart, so inlining this code made the plugin much bigger in memory.
+*/
+void FunModes_DeclareCvar(int modeIndex, int cvarIndex, const char[] name, const char[] defaultValue,
+							const char[] description, const char[] values, ConVarType type)
+{
+	g_ModesInfo[modeIndex].cvars[cvarIndex].modeIndex = modeIndex;
+	g_ModesInfo[modeIndex].cvars[cvarIndex].cvarIndex = cvarIndex;
+	strcopy(g_ModesInfo[modeIndex].cvars[cvarIndex].name, sizeof(FM_ConVar::name), name);
+	strcopy(g_ModesInfo[modeIndex].cvars[cvarIndex].defaultValue, sizeof(FM_ConVar::defaultValue), defaultValue);
+	strcopy(g_ModesInfo[modeIndex].cvars[cvarIndex].currentValue, sizeof(FM_ConVar::currentValue), defaultValue);
+	strcopy(g_ModesInfo[modeIndex].cvars[cvarIndex].description, sizeof(FM_ConVar::description), description);
+	strcopy(g_ModesInfo[modeIndex].cvars[cvarIndex].values, sizeof(FM_ConVar::values), values);
+	g_ModesInfo[modeIndex].cvars[cvarIndex].type = type;
+}
 
 /*
 * Changes the current mode the compiler is reading's info.
@@ -374,8 +422,32 @@ enum struct ModeInfo
 * @param %3		The index of the enable/disable cvar relative to the mode.
 */
 #define FUNMODES_REGISTER_MODE() \
-		THIS_MODE_INDEX = g_iLastModeIndex++; \
-		THIS_MODE_INFO.index = THIS_MODE_INDEX; \
-		VALIDATE_FM_FORWARDS()
+		THIS_MODE_INDEX = FunModes_RegisterMode(THIS_MODE_NAME);
+
+int FunModes_RegisterMode(const char[] modeName)
+{
+	int modeIndex = g_iLastModeIndex++;
+	g_ModesInfo[modeIndex].index = modeIndex;
+	g_ModesInfo[modeIndex].roulette = true;
+
+	FunModes_ValidateForwards(modeIndex, modeName);
+	return modeIndex;
+}
+
+void FunModes_ValidateForwards(int modeIndex, const char[] modeName)
+{
+	VALIDATE_FM_FORWARDS()
+}
+
+/* The forward of a mode is the function named "<forward>_<mode name>" */
+Function FunModes_GetModeForward(const char[] forwardName, const char[] modeName)
+{
+	char name[64];
+	FormatEx(name, sizeof(name), "%s_%s", forwardName, modeName);
+	return GetFunctionByName(null, name);
+}
+
+/* Shared helpers for the modes (round tracking, hazards, speed, hud) */
+#include "Shared.sp"
 
 #include "ModesInclude.sp"

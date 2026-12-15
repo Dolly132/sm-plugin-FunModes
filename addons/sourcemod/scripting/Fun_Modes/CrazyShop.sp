@@ -64,7 +64,7 @@ enum struct CrazyShop_Item
 	float amount;
 	float time;
 	CrazyShop_DataType type;
-	char amountName[32];
+	char amountName[32];	// phrase of the amount's name
 }
 
 static CrazyShop_Item g_CrazyShopItems[] =
@@ -73,13 +73,13 @@ static CrazyShop_Item g_CrazyShopItems[] =
 	
 	/* Humans Items (Team = 1) */
 	{
-		"More HP", 1, 5, 100.0, 0.0, DATATYPE_AMOUNT, "HP Amount to Add"
+		"More HP", 1, 5, 100.0, 0.0, DATATYPE_AMOUNT, "CrazyShop_AmountHP"
 	},
 	{
 		"Infect Protection", 1, 10, 0.0, 15.0, DATATYPE_TIME, ""
 	},
 	{
-		"Super Weapon", 1, 30, 2.5, 15.0, DATATYPE_BOTH, "Damage Scale"
+		"Super Weapon", 1, 30, 2.5, 15.0, DATATYPE_BOTH, "CrazyShop_AmountDamageScale"
 	},
 	{
 		"Laser Protection", 1, 10, 0.0, 20.0, DATATYPE_TIME, ""
@@ -91,21 +91,21 @@ static CrazyShop_Item g_CrazyShopItems[] =
 		"Buy a smokegrenade", 1, 10, 0.0, 0.0, DATATYPE_NONE, ""
 	},
 	{
-		"Slow Beacon", 1, 30, 0.01, 15.0, DATATYPE_BOTH, "Speed Value (absolute)"
+		"Slow Beacon", 1, 30, 0.01, 15.0, DATATYPE_BOTH, "CrazyShop_AmountSlowSpeed"
 	},
 	
 	/* Zombies Items (Team = 0) */
 	{
-		"More Speed", 0, 10, 0.2, 15.0, DATATYPE_BOTH, "Speed Value (+)"
+		"More Speed", 0, 10, 0.2, 15.0, DATATYPE_BOTH, "CrazyShop_AmountSpeed"
 	},
 	{
-		"KB Protection", 0, 20, 0.2, 15.0, DATATYPE_BOTH, "Knockback Value (absolute)"
+		"KB Protection", 0, 20, 0.2, 15.0, DATATYPE_BOTH, "CrazyShop_AmountKnockback"
 	},
 	{
-		"Lower Gravity", 0, 10, -0.2, 15.0, DATATYPE_BOTH, "Gravity Value (-)"
+		"Lower Gravity", 0, 10, -0.2, 15.0, DATATYPE_BOTH, "CrazyShop_AmountGravity"
 	},
 	{
-		"Hurting Machine", 0, 20, 20.0, 15.0, DATATYPE_BOTH, "Damage"
+		"Hurting Machine", 0, 20, 20.0, 15.0, DATATYPE_BOTH, "CrazyShop_AmountDamage"
 	},
 	{
 		"Ignite Immunity", 0, 10, 0.0, 20.0, DATATYPE_TIME, ""
@@ -123,12 +123,14 @@ static CrazyShop_Item g_CrazyShopItems[] =
 enum struct CrazyShop_PlayerData
 {
 	int credits;
+	int originalCredits;
 	int itemsCount[ITEMS_COUNT];
 	int originalItemsCount[ITEMS_COUNT];
 	bool isItemActive[ITEMS_COUNT];
 	
 	int dealtDamage;
 	bool isInDB;
+	bool isLoaded;
 	
 	/* Temp Vars, Basically the vars that the item activations use */
 	bool infectionProtect;
@@ -152,8 +154,10 @@ enum struct CrazyShop_PlayerData
 		if (!tempVarsOnly)
 		{
 			this.credits = 0;
+			this.originalCredits = 0;
 			this.dealtDamage = 0;
 			this.isInDB = false;
+			this.isLoaded = false;
 			for (int i = 0; i < sizeof(CrazyShop_PlayerData::itemsCount); i++)
 			{
 				this.itemsCount[i] = 0;
@@ -183,20 +187,28 @@ int g_iCrazyShopPreviousItem[MAXPLAYERS + 1];
 int g_iCrazyShopProps;
 
 Database g_hCrazyShop_DB;
+bool g_bCrazyShop_DBConnecting;
+bool g_bCrazyShop_DBMySQL;
+Handle g_hCrazyShop_DBRetryTimer;
 
 /* Macros */
 /***************************************************************/
 #define THIS_MODE_DB					g_hCrazyShop_DB
-#define CRAZYSHOP_DB_NAME				"FM_CrazyShop" // Only SQLITE is supported
-#define CRAZYSHOP_DB_DATA_COLUMN		"clients_data"
-#define CRAZYSHOP_DB_ITEMS_DATA_COLUMN	"shop_items_data"
+#define CRAZYSHOP_DB_NAME				"FM_CrazyShop" // MYSQL or SQLITE
+#define CRAZYSHOP_DB_DATA_COLUMN		"fm_crazyshop_credits"
+#define CRAZYSHOP_DB_ITEMS_DATA_COLUMN	"fm_crazyshop_items"
+#define CRAZYSHOP_DB_OLD_DATA_COLUMN		"clients_data" // Before 3.2.1, renamed on connect
+#define CRAZYSHOP_DB_OLD_ITEMS_DATA_COLUMN	"shop_items_data" // Before 3.2.1, renamed on connect
+#define CRAZYSHOP_DB_RETRY_DELAY		30.0
 /***************************************************************/
 #define PLAYER_CREDITS(%1) 			g_CrazyShopPlayerData[%1].credits
+#define PLAYER_CREDITS_OG(%1)		g_CrazyShopPlayerData[%1].originalCredits
 #define PLAYER_ITEM_COUNT(%1,%2)	g_CrazyShopPlayerData[%1].itemsCount[%2]
 #define PLAYER_ITEM_COUNT_OG(%1,%2)	g_CrazyShopPlayerData[%1].originalItemsCount[%2]
 #define PLAYER_ITEM_ACTIVE(%1,%2)	g_CrazyShopPlayerData[%1].isItemActive[%2]
 #define DAMAGE_DEALT(%1)			g_CrazyShopPlayerData[%1].dealtDamage
 #define PLAYER_IN_DB(%1)			g_CrazyShopPlayerData[%1].isInDB
+#define PLAYER_LOADED(%1)			g_CrazyShopPlayerData[%1].isLoaded
 #define PLAYER_RESET(%1)			g_CrazyShopPlayerData[%1].Reset()
 #define PLAYER_RESET_TEMP_VARS(%1)	g_CrazyShopPlayerData[%1].Reset(true)
 #define PLAYER_TEMP_VAR(%1,%2)		g_CrazyShopPlayerData[%1].%2
@@ -219,6 +231,8 @@ public void OnPluginStart_CrazyShop()
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_WEAPONS;
+	THIS_MODE_INFO.roulette = false;
 
 	/* COMMANDS */
 	/* THESE ARE THE STANDARD COMMANDS THAT ALL MODES SHOULD HAVE */
@@ -349,7 +363,14 @@ public void OnClientPutInServer_CrazyShop(int client)
 
 public void OnClientDisconnect_CrazyShop(int client)
 {
-	if (!THIS_MODE_INFO.isOn || THIS_MODE_DB == null)
+	// Whoever takes this slot next has to load their own data before anything gets saved for them
+	bool loaded = PLAYER_LOADED(client);
+	PLAYER_LOADED(client) = false;
+
+	// ... and starts without the items that were still running
+	CrazyShop_EndItems(client);
+
+	if (!THIS_MODE_INFO.isOn)
 		return;
 
 	for (int i = 1; i <= MaxClients; i++)
@@ -358,17 +379,43 @@ public void OnClientDisconnect_CrazyShop(int client)
 			PLAYER_TEMP_VAR(i, grabbedTarget) = -1;
 	}
 
-	if (!THIS_MODE_INFO.isOn || THIS_MODE_DB == null)
+	if (THIS_MODE_DB == null)
 		return;
 
-	if (!PLAYER_IN_DB(client))
-		CrazyShop_DB_AddPlayer(client);
-	else
-		CrazyShop_DB_SaveCredits(client);
-
-	CrazyShop_DB_CheckItems(client);
+	// Saving a player whose data was never loaded would overwrite their saved credits and items with 0
+	if (loaded)
+		CrazyShop_DB_SavePlayer(client);
 
 	PLAYER_RESET(client);
+}
+
+/* Ends the items still running for this player, and what they did to the others */
+void CrazyShop_EndItems(int client)
+{
+	// The human this zombie is pulling gets their speed back
+	int target = PLAYER_TEMP_VAR(client, grabbedTarget);
+	if (target > 0 && target <= MaxClients && IsClientInGame(target))
+	{
+		PLAYER_ITEM_ACTIVE(target, 1) = false;
+		PLAYER_TEMP_VAR(target, infectionProtect) = false;
+		SetEntPropFloat(target, Prop_Send, "m_flMaxspeed", PLAYER_TEMP_VAR(client, originalTargetMaxSpeed));
+	}
+
+	// Slowed by a slow beacon
+	if (PLAYER_TEMP_VAR(client, gotSlowed) && PLAYER_TEMP_VAR(client, originalSpeed) > 0.0 && IsClientInGame(client))
+		SetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue", PLAYER_TEMP_VAR(client, originalSpeed));
+
+	bool slowBeacon = PLAYER_ITEM_ACTIVE(client, 6);
+	for (int i = 0; i < ITEMS_COUNT; i++)
+		PLAYER_ITEM_ACTIVE(client, i) = false;
+
+	// This also kills the slow beacon's repeat timer ...
+	PLAYER_RESET_TEMP_VARS(client);
+	PLAYER_TEMP_VAR(client, originalWeapon)[0] = '\0';
+
+	// ... so the zombies it slowed get their speed back here
+	if (slowBeacon)
+		CrazyShop_ResetSpeed();
 }
 
 public void Event_RoundStart_CrazyShop()
@@ -432,7 +479,7 @@ public void OnTakeDamagePost_CrazyShop(int victim, int attacker, float damage)
 		if (credits <= 0)
 			return;
 
-		CPrintToChat(attacker, "%s You have been given {olive}%d credits {lightgreen}for damaging the zombies!", THIS_MODE_INFO.tag, credits);
+		CPrintToChat(attacker, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_CreditsEarned", credits);
 
 		PLAYER_CREDITS(attacker) += credits;
 		DAMAGE_DEALT(attacker) = 0;
@@ -546,13 +593,9 @@ void CrazyShop_CheckIgnite(int userid)
 	}
 }
 
-public void OnPlayerRunCmdPost_CrazyShop(int client, int buttons, int impulse)
+/* The flashlight key opens the shop */
+public void OnFlashlight_CrazyShop(int client)
 {
-	#pragma unused buttons
-
-	if (!THIS_MODE_INFO.isOn)
-		return;
-
 	if (!IsPlayerAlive(client))
 		return;
 
@@ -560,12 +603,8 @@ public void OnPlayerRunCmdPost_CrazyShop(int client, int buttons, int impulse)
 	if (currentTime <= PLAYER_TEMP_VAR(client, lastUse))
 		return;
 
-	// https://github.com/ValveSoftware/source-sdk-2013/blob/7191ecc418e28974de8be3a863eebb16b974a7ef/src/game/server/player.cpp#L6073
-	if (impulse == 100)
-	{
-		PLAYER_TEMP_VAR(client, lastUse) = currentTime + 2.0;
-		CrazyShop_OpenAvailableItems(client);
-	}
+	PLAYER_TEMP_VAR(client, lastUse) = currentTime + 2.0;
+	CrazyShop_OpenAvailableItems(client);
 }
 
 /* TODO: Handle this in FunModes.sp */
@@ -578,23 +617,52 @@ public void OnClientPostAdminCheck(int client)
 	if (IsFakeClient(client))
 		return;
 
-	CrazyShop_DB_GetData(client, CRAZYSHOP_DB_DATA_COLUMN, "credits");
-	CrazyShop_DB_GetData(client, CRAZYSHOP_DB_ITEMS_DATA_COLUMN, "item,count");
+	CrazyShop_DB_GetData(client);
+}
+
+void CrazyShop_DB_Connect()
+{
+	if (THIS_MODE_DB != null || g_bCrazyShop_DBConnecting)
+		return;
+
+	g_bCrazyShop_DBConnecting = true;
+	Database.Connect(CrazyShop_DB_OnConnect, CRAZYSHOP_DB_NAME);
 }
 
 void CrazyShop_DB_OnConnect(Database db, const char[] error, any data)
 {
-	// We are not bothered to reconnect
+	g_bCrazyShop_DBConnecting = false;
+
 	if (db == null || error[0])
 	{
-		LogError("[FM-%s] Couldn't connect to database, error: %s", THIS_MODE_INFO.name, error);
+		LogError("[FM-%s] Couldn't connect to database, retrying in %.0f seconds, error: %s", THIS_MODE_INFO.name, CRAZYSHOP_DB_RETRY_DELAY, error);
+		delete db;
+
+		if (g_hCrazyShop_DBRetryTimer == null)
+			g_hCrazyShop_DBRetryTimer = CreateTimer(CRAZYSHOP_DB_RETRY_DELAY, Timer_CrazyShop_DBRetry);
+
+		return;
+	}
+
+	if (THIS_MODE_DB != null)
+	{
+		delete db;
 		return;
 	}
 
 	THIS_MODE_DB = db;
-	THIS_MODE_DB.SetCharset("utf8mb4");
 
 	CrazyShop_DB_CreateTables();
+}
+
+Action Timer_CrazyShop_DBRetry(Handle timer)
+{
+	g_hCrazyShop_DBRetryTimer = null;
+
+	if (THIS_MODE_INFO.isOn && g_bCrazyShop_SaveCredits)
+		CrazyShop_DB_Connect();
+
+	return Plugin_Stop;
 }
 
 void CrazyShop_DB_CreateTables()
@@ -602,226 +670,291 @@ void CrazyShop_DB_CreateTables()
 	char driver[10];
 	THIS_MODE_DB.Driver.GetIdentifier(driver, sizeof(driver));
 
-	if (strcmp(driver, "sqlite", false) != 0)
+	if (strcmp(driver, "mysql", false) == 0)
+		g_bCrazyShop_DBMySQL = true;
+	else if (strcmp(driver, "sqlite", false) == 0)
+		g_bCrazyShop_DBMySQL = false;
+	else
 	{
 		delete THIS_MODE_DB;
-		LogError("[FM-%s] Only SQLITE is supported", THIS_MODE_INFO.name);
+		LogError("[FM-%s] Unsupported database driver \"%s\", only mysql and sqlite are supported", THIS_MODE_INFO.name, driver);
 		return;
 	}
 
-	Transaction tr = SQL_CreateTransaction();
+	// The tables had generic names before, also used by other plugins (SelfMute has a `clients_data` table):
+	// look for old tables that have a CrazyShop column and can be renamed
+	char query[1024];
+	if (g_bCrazyShop_DBMySQL)
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '%s' AND column_name = 'credits') "
+					... "AND NOT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s'), "
+					... "EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '%s' AND column_name = 'count') "
+					... "AND NOT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s')",
+						CRAZYSHOP_DB_OLD_DATA_COLUMN, CRAZYSHOP_DB_DATA_COLUMN, CRAZYSHOP_DB_OLD_ITEMS_DATA_COLUMN, CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+	else
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"SELECT EXISTS(SELECT 1 FROM `sqlite_master` WHERE `type` = 'table' AND `name` = '%s' AND `sql` LIKE '%%`credits`%%') "
+					... "AND NOT EXISTS(SELECT 1 FROM `sqlite_master` WHERE `type` = 'table' AND `name` = '%s'), "
+					... "EXISTS(SELECT 1 FROM `sqlite_master` WHERE `type` = 'table' AND `name` = '%s' AND `sql` LIKE '%%`count`%%') "
+					... "AND NOT EXISTS(SELECT 1 FROM `sqlite_master` WHERE `type` = 'table' AND `name` = '%s')",
+						CRAZYSHOP_DB_OLD_DATA_COLUMN, CRAZYSHOP_DB_DATA_COLUMN, CRAZYSHOP_DB_OLD_ITEMS_DATA_COLUMN, CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+
+	THIS_MODE_DB.Query(DB_CrazyShop_OnCheckOldTables, query, _, DBPrio_High);
+}
+
+void DB_CrazyShop_OnCheckOldTables(Database db, DBResultSet results, const char[] error, any data)
+{
+	if (THIS_MODE_DB == null)
+		return;
+
+	// Creating the new tables now would leave the old data behind for good
+	if (results == null || !results.FetchRow())
+	{
+		LogError("[FM-%s] Error while looking for the old tables (%s): %s", THIS_MODE_INFO.name, g_bCrazyShop_DBMySQL ? "MYSQL" : "SQLITE", error);
+		return;
+	}
+
+	Transaction tr = new Transaction();
 
 	char query[1024];
-	THIS_MODE_DB.Format(query, sizeof(query),
-					"CREATE TABLE IF NOT EXISTS `%s` ("
-				... "`client_steamid` INTEGER PRIMARY KEY NOT NULL,"
-				... "`credits` INTEGER NOT NULL)", CRAZYSHOP_DB_DATA_COLUMN);
+	if (results.FetchInt(0))
+	{
+		LogMessage("[FM-%s] Renaming table `%s` to `%s`", THIS_MODE_INFO.name, CRAZYSHOP_DB_OLD_DATA_COLUMN, CRAZYSHOP_DB_DATA_COLUMN);
+		THIS_MODE_DB.Format(query, sizeof(query), "ALTER TABLE `%s` RENAME TO `%s`", CRAZYSHOP_DB_OLD_DATA_COLUMN, CRAZYSHOP_DB_DATA_COLUMN);
+		tr.AddQuery(query);
+	}
 
-	tr.AddQuery(query);
+	if (results.FetchInt(1))
+	{
+		LogMessage("[FM-%s] Renaming table `%s` to `%s`", THIS_MODE_INFO.name, CRAZYSHOP_DB_OLD_ITEMS_DATA_COLUMN, CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+		THIS_MODE_DB.Format(query, sizeof(query), "ALTER TABLE `%s` RENAME TO `%s`", CRAZYSHOP_DB_OLD_ITEMS_DATA_COLUMN, CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+		tr.AddQuery(query);
+	}
 
-	THIS_MODE_DB.Format(query, sizeof(query),
-					"CREATE TABLE IF NOT EXISTS `%s` ("
-				... "`client_steamid` INTEGER NOT NULL,"
-				... "`item` INTEGER NOT NULL,"
-				... "`count` INTEGER NOT NULL,"
-				... "UNIQUE(`client_steamid`, `item`))", CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+	if (g_bCrazyShop_DBMySQL)
+	{
+		// Signed like the SQLite INTEGER columns: the account id is formatted with %d
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"CREATE TABLE IF NOT EXISTS `%s` ("
+					... "`client_steamid` INT NOT NULL,"
+					... "`credits` INT NOT NULL,"
+					... "PRIMARY KEY(`client_steamid`))", CRAZYSHOP_DB_DATA_COLUMN);
 
-	tr.AddQuery(query);
+		tr.AddQuery(query);
+
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"CREATE TABLE IF NOT EXISTS `%s` ("
+					... "`client_steamid` INT NOT NULL,"
+					... "`item` INT NOT NULL,"
+					... "`count` INT NOT NULL,"
+					... "PRIMARY KEY(`client_steamid`, `item`))", CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+
+		tr.AddQuery(query);
+	}
+	else
+	{
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"CREATE TABLE IF NOT EXISTS `%s` ("
+					... "`client_steamid` INTEGER PRIMARY KEY NOT NULL,"
+					... "`credits` INTEGER NOT NULL)", CRAZYSHOP_DB_DATA_COLUMN);
+
+		tr.AddQuery(query);
+
+		THIS_MODE_DB.Format(query, sizeof(query),
+						"CREATE TABLE IF NOT EXISTS `%s` ("
+					... "`client_steamid` INTEGER NOT NULL,"
+					... "`item` INTEGER NOT NULL,"
+					... "`count` INTEGER NOT NULL,"
+					... "UNIQUE(`client_steamid`, `item`))", CRAZYSHOP_DB_ITEMS_DATA_COLUMN);
+
+		tr.AddQuery(query);
+	}
 
 	THIS_MODE_DB.Execute(tr, DB_CrazyShop_TablesOnSuccess, DB_CrazyShop_TablesOnError, _, DBPrio_High);
 }
 
 void DB_CrazyShop_TablesOnSuccess(Database database, any data, int queries, Handle[] results, any[] queryData)
 {
-	LogMessage("[FM-%s] Successfully created tables (SQLITE)", THIS_MODE_INFO.name);
+	LogMessage("[FM-%s] Successfully created tables (%s)", THIS_MODE_INFO.name, g_bCrazyShop_DBMySQL ? "MYSQL" : "SQLITE");
 
 	// here is where we get players' credits and items:
-	for (int i = 1; i <= MaxClients; i++)
-	{
-		if (!IsClientInGame(i) || IsFakeClient(i))
-			continue;
-
-		CrazyShop_DB_GetData(i, CRAZYSHOP_DB_DATA_COLUMN, "credits");
-		CrazyShop_DB_GetData(i, CRAZYSHOP_DB_ITEMS_DATA_COLUMN, "item,count");
-	}
+	CrazyShop_DB_GetAllData();
 }
 
 void DB_CrazyShop_TablesOnError(Database database, any data, int queries, const char[] error, int failIndex, any[] queryData)
 {
-	LogError("[FM-%s] Error while creating tables (SQLITE): %s", error);
+	LogError("[FM-%s] Error while creating tables (%s): %s", THIS_MODE_INFO.name, g_bCrazyShop_DBMySQL ? "MYSQL" : "SQLITE", error);
 }
 
-void CrazyShop_DB_GetData(int client, const char[] table, const char[] column)
+void CrazyShop_DB_GetAllData()
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsFakeClient(i) || PLAYER_LOADED(i))
+			continue;
+
+		CrazyShop_DB_GetData(i);
+	}
+}
+
+void CrazyShop_DB_GetData(int client)
 {
 	int steamID = GetSteamAccountID(client);
 	if (!steamID)
 		return;
 
-	char query[1024];
-	THIS_MODE_DB.Format(query, sizeof(query), "SELECT %s FROM `%s` WHERE `client_steamid`=%d", column, table, steamID);
+	Transaction tr = new Transaction();
 
-	DataPack pack = new DataPack();
-	pack.WriteCell(GetClientUserId(client));
-	pack.WriteCell(column[0]);
+	char query[256];
+	THIS_MODE_DB.Format(query, sizeof(query), "SELECT `credits` FROM `%s` WHERE `client_steamid`=%d", CRAZYSHOP_DB_DATA_COLUMN, steamID);
+	tr.AddQuery(query);
 
-	THIS_MODE_DB.Query(DB_CrazyShop_OnGetData, query, pack, DBPrio_Normal);
+	THIS_MODE_DB.Format(query, sizeof(query), "SELECT `item`, `count` FROM `%s` WHERE `client_steamid`=%d", CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID);
+	tr.AddQuery(query);
+
+	THIS_MODE_DB.Execute(tr, DB_CrazyShop_OnGetData, DB_CrazyShop_OnGetDataError, GetClientUserId(client), DBPrio_Normal);
 }
 
-void DB_CrazyShop_OnGetData(Database db, DBResultSet results, const char[] error, DataPack pack)
+void DB_CrazyShop_OnGetData(Database db, any userid, int queries, DBResultSet[] results, any[] queryData)
 {
-	if (error[0])
-	{
-		LogError("[FM-%s] Error getting client data: %s", THIS_MODE_INFO.name, error);
-		delete pack;
-		return;
-	}
-
-	if (results == null || !results.RowCount)
-	{
-		delete pack;
-		return;
-	}
-
-	pack.Reset();
-
-	int client = GetClientOfUserId(pack.ReadCell());
+	int client = GetClientOfUserId(userid);
 	if (!client)
-	{
-		delete pack;
-		return;
-	}
-
-	bool isCredits = pack.ReadCell() == 'c';
-	delete pack;
-
-	if (!results.FetchRow())
 		return;
 
-	if (isCredits)
-	{
-		PLAYER_IN_DB(client) = true;
-		PLAYER_CREDITS(client) = results.FetchInt(0);
-	}
-	else
-	{
-		// 2 fields here (item and count)
-		results.Rewind();
-		while (results.FetchRow())
-		{
-			int item = results.FetchInt(0);
-			int count = results.FetchInt(1);
-
-			PLAYER_ITEM_COUNT(client, item) = count;
-			PLAYER_ITEM_COUNT_OG(client, item) = count;
-		}
-	}
-}
-
-void CrazyShop_DB_AddPlayer(int client)
-{
-	int steamID = GetSteamAccountID(client);
-	if (!steamID)
-		return;
-
-	char query[1024];
-	THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `credits`) VALUES (%d, %d) "
-										    ... "ON CONFLICT(`client_steamid`) DO UPDATE SET `credits`=excluded.credits",
-										    	CRAZYSHOP_DB_DATA_COLUMN, steamID, PLAYER_CREDITS(client));
-
-	THIS_MODE_DB.Query(DB_CrazyShop_OnAddPlayer, query, _, DBPrio_High);
-}
-
-void DB_CrazyShop_OnAddPlayer(Database db, DBResultSet results, const char[] error, DataPack pack)
-{
-	if (error[0])
-		LogError("[FM-%s] Error while inserting data: %s", THIS_MODE_INFO.name, error);
-}
-
-void CrazyShop_DB_SaveCredits(int client)
-{
-	int steamID = GetSteamAccountID(client);
-	if (!steamID)
-		return;
-
-	char query[1024];
-	THIS_MODE_DB.Format(query, sizeof(query), 	"UPDATE `%s` SET `credits`=%d WHERE `client_steamid`=%d",
-										    	CRAZYSHOP_DB_DATA_COLUMN, PLAYER_CREDITS(client), steamID);
-
-	THIS_MODE_DB.Query(DB_CrazyShop_OnSaveCredits, query, _, DBPrio_High);
-}
-
-void DB_CrazyShop_OnSaveCredits(Database db, DBResultSet results, const char[] error, DataPack pack)
-{
-	if (error[0])
-		LogError("[FM-%s] Error while saving player credits: %s", THIS_MODE_INFO.name, error);
-}
-
-void CrazyShop_DB_CheckItems(int client)
-{
-	int steamID = GetSteamAccountID(client);
-	if (!steamID)
-		return;
-
-	char query[1024];
-	bool hasItems = false;
+	// The database is the source of truth, drop whatever this slot held before
+	PLAYER_CREDITS(client) = 0;
+	PLAYER_CREDITS_OG(client) = 0;
 	for (int i = 0; i < sizeof(CrazyShop_PlayerData::itemsCount); i++)
 	{
-		if (PLAYER_ITEM_COUNT(client, i) > 0)
-		{
-			hasItems = true;
-			break;
-		}
+		PLAYER_ITEM_COUNT(client, i) = 0;
+		PLAYER_ITEM_COUNT_OG(client, i) = 0;
 	}
 
-	if (!hasItems)
+	PLAYER_IN_DB(client) = results[0].FetchRow();
+	if (PLAYER_IN_DB(client))
 	{
-		THIS_MODE_DB.Format(query, sizeof(query), 	"DELETE FROM `%s` WHERE `client_steamid`=%d",
-											    	CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID);
-
-		THIS_MODE_DB.Query(DB_CrazyShop_OnCheckItems, query, _, DBPrio_High);
+		PLAYER_CREDITS(client) = results[0].FetchInt(0);
+		PLAYER_CREDITS_OG(client) = PLAYER_CREDITS(client);
 	}
-	else
+
+	// 2 fields here (item and count)
+	while (results[1].FetchRow())
 	{
-		for (int i = 0; i < sizeof(CrazyShop_PlayerData::itemsCount); i++)
-		{
-			THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `item`, `count`) VALUES "
-													... "(%d, %d, %d) ON CONFLICT(`client_steamid`, `item`) DO UPDATE SET "
-													... "`count` = excluded.count WHERE `count` != excluded.count",
-												    	CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID, i, PLAYER_ITEM_COUNT(client, i));
+		int item = results[1].FetchInt(0);
+		if (item < 0 || item >= sizeof(CrazyShop_PlayerData::itemsCount))
+			continue;
 
-			THIS_MODE_DB.Query(DB_CrazyShop_OnCheckItems, query, _, DBPrio_High);
-		}
+		int count = results[1].FetchInt(1);
+
+		PLAYER_ITEM_COUNT(client, item) = count;
+		PLAYER_ITEM_COUNT_OG(client, item) = count;
 	}
+
+	PLAYER_LOADED(client) = true;
 }
 
-void DB_CrazyShop_OnCheckItems(Database db, DBResultSet results, const char[] error, DataPack pack)
+void DB_CrazyShop_OnGetDataError(Database db, any userid, int queries, const char[] error, int failIndex, any[] queryData)
 {
-	if (error[0])
-		LogError("[FM-%s] Error while checking player credits: %s", THIS_MODE_INFO.name, error);
+	LogError("[FM-%s] Error getting client data: %s", THIS_MODE_INFO.name, error);
+}
+
+/* Only writes what changed since the player's data was loaded, all in one transaction */
+void CrazyShop_DB_SavePlayer(int client)
+{
+	int steamID = GetSteamAccountID(client);
+	if (!steamID)
+		return;
+
+	Transaction tr = new Transaction();
+	int queries = 0;
+
+	char query[512];
+	if (!PLAYER_IN_DB(client) || PLAYER_CREDITS(client) != PLAYER_CREDITS_OG(client))
+	{
+		if (g_bCrazyShop_DBMySQL)
+			THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `credits`) VALUES (%d, %d) "
+												    ... "ON DUPLICATE KEY UPDATE `credits`=VALUES(`credits`)",
+												    	CRAZYSHOP_DB_DATA_COLUMN, steamID, PLAYER_CREDITS(client));
+		else
+			THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `credits`) VALUES (%d, %d) "
+												    ... "ON CONFLICT(`client_steamid`) DO UPDATE SET `credits`=excluded.credits",
+												    	CRAZYSHOP_DB_DATA_COLUMN, steamID, PLAYER_CREDITS(client));
+
+		tr.AddQuery(query);
+		queries++;
+	}
+
+	for (int i = 0; i < sizeof(CrazyShop_PlayerData::itemsCount); i++)
+	{
+		if (PLAYER_ITEM_COUNT(client, i) == PLAYER_ITEM_COUNT_OG(client, i))
+			continue;
+
+		// A missing row loads as a count of 0
+		if (PLAYER_ITEM_COUNT(client, i) > 0)
+		{
+			if (g_bCrazyShop_DBMySQL)
+				THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `item`, `count`) VALUES "
+														... "(%d, %d, %d) ON DUPLICATE KEY UPDATE "
+														... "`count`=VALUES(`count`)",
+													    	CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID, i, PLAYER_ITEM_COUNT(client, i));
+			else
+				THIS_MODE_DB.Format(query, sizeof(query), 	"INSERT INTO `%s` (`client_steamid`, `item`, `count`) VALUES "
+														... "(%d, %d, %d) ON CONFLICT(`client_steamid`, `item`) DO UPDATE SET "
+														... "`count` = excluded.count",
+													    	CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID, i, PLAYER_ITEM_COUNT(client, i));
+		}
+		else
+		{
+			THIS_MODE_DB.Format(query, sizeof(query), 	"DELETE FROM `%s` WHERE `client_steamid`=%d AND `item`=%d",
+												    	CRAZYSHOP_DB_ITEMS_DATA_COLUMN, steamID, i);
+		}
+
+		tr.AddQuery(query);
+		queries++;
+	}
+
+	if (!queries)
+	{
+		delete tr;
+		return;
+	}
+
+	THIS_MODE_DB.Execute(tr, _, DB_CrazyShop_OnSavePlayerError, _, DBPrio_High);
+}
+
+void DB_CrazyShop_OnSavePlayerError(Database db, any data, int queries, const char[] error, int failIndex, any[] queryData)
+{
+	LogError("[FM-%s] Error while saving player data: %s", THIS_MODE_INFO.name, error);
 }
 
 public Action Cmd_CrazyShopToggle(int client, int args)
 {
 	if (!g_bCrazyShop_Enabled)
 	{
-		CReplyToCommand(client, "%s CrazyShop Mode is currently Disabled", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+	THIS_MODE_INFO.byRoulette = false;
 
-	CPrintToChatAll("%s CrazyShop Mode is now %s!", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "On" : "Off");
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff", THIS_MODE_INFO.name);
 
 	if (THIS_MODE_INFO.isOn)
 	{
 		FunModes_HookEvent(g_bEvent_RoundStart, "round_start", Event_RoundStart);
 		FunModes_HookEvent(g_bEvent_RoundEnd, "round_end", Event_RoundEnd);
 
-		CPrintToChatAll("%s Earn credits by defending and shooting the zombies!", THIS_MODE_INFO.tag);
-		CPrintToChatAll("%s Type {olive}!crazyshop {lightgreen}to open the Shop Menu and buy powerful items!", THIS_MODE_INFO.tag);
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "CrazyShop_HowToEarn");
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "CrazyShop_HowToOpen");
 
-		if (g_bCrazyShop_SaveCredits && THIS_MODE_DB == null)
-			Database.Connect(CrazyShop_DB_OnConnect, CRAZYSHOP_DB_NAME);
+		if (g_bCrazyShop_SaveCredits)
+		{
+			if (THIS_MODE_DB == null)
+				CrazyShop_DB_Connect();
+			else
+				CrazyShop_DB_GetAllData(); // Players who joined while the mode was off were never loaded
+		}
 
 		CrazyShop_GetItems();
 
@@ -836,7 +969,8 @@ public Action Cmd_CrazyShopToggle(int client, int args)
 			g_bSDKHook_OnTakeDamage[i] = true;
 		}
 
-		FunModes_RestartRound();
+		// No round restart: the shop opens in the current round
+		Event_RoundStart_CrazyShop();
 	}
 	else
 	{
@@ -862,8 +996,9 @@ void CrazyShop_GetItems()
 
 	KeyValues kv = new KeyValues("Items");
 
-	if (!kv.ImportFromFile(filePath))
+	if (!FunModes_LoadKV(kv, filePath))
 	{
+		LogError("[FunModes-CrazyShop] %s", g_sKvError);
 		delete kv;
 		return;
 	}
@@ -906,12 +1041,12 @@ void CrazyShop_AdminPanel(int client)
 {
 	Menu menu = new Menu(Menu_CrazyShop_AdminPanel);
 
-	menu.SetTitle("[CrazyShop] Admin Panel (The secret place, shhh!)");
+	menu.SetTitle("[CrazyShop] %T", "CrazyShop_AdminPanel", client);
 
 	for (int i = 0; i < sizeof(g_CrazyShopItems); i++)
 	{
 		char item[128];
-		FormatEx(item, sizeof(item), "%s - Edit", g_CrazyShopItems[i].name);
+		FormatEx(item, sizeof(item), "%T", "CrazyShop_ItemEdit", client, g_CrazyShopItems[i].name);
 
 		menu.AddItem(NULL_STRING, item);
 	}
@@ -941,28 +1076,34 @@ void CrazyShop_OpenItemSettings(int client, int item)
 	Menu menu = new Menu(Menu_CrazyShop_ItemSettings);
 
 	CrazyShop_DataType type = g_CrazyShopItems[item].type;
-	char valuesString[sizeof(CrazyShop_Item::amountName) + 32];
+	char valuesString[192], amountName[64], itemText[128];
+	if (type == DATATYPE_AMOUNT || type == DATATYPE_BOTH)
+		FormatEx(amountName, sizeof(amountName), "%T", g_CrazyShopItems[item].amountName, client);
+
 	switch (type)
 	{
-		case DATATYPE_AMOUNT: FormatEx(valuesString, sizeof(valuesString), "%s: %.2f", g_CrazyShopItems[item].amountName, g_CrazyShopItems[item].amount);
-		case DATATYPE_TIME: FormatEx(valuesString, sizeof(valuesString), "Time: %.2fs", g_CrazyShopItems[item].time);
-		case DATATYPE_BOTH: FormatEx(valuesString, sizeof(valuesString), "%s: %.2f\nTime: %.2fs", g_CrazyShopItems[item].amountName, g_CrazyShopItems[item].amount, g_CrazyShopItems[item].time);
+		case DATATYPE_AMOUNT: FormatEx(valuesString, sizeof(valuesString), "%s: %.2f", amountName, g_CrazyShopItems[item].amount);
+		case DATATYPE_TIME: FormatEx(valuesString, sizeof(valuesString), "%T", "CrazyShop_TimeValue", client, g_CrazyShopItems[item].time);
+		case DATATYPE_BOTH: FormatEx(valuesString, sizeof(valuesString), "%s: %.2f\n%T", amountName, g_CrazyShopItems[item].amount, "CrazyShop_TimeValue", client, g_CrazyShopItems[item].time);
 	}
 
-	menu.SetTitle("[CrazyShop] %s - Settings\nPrice: %d\n%s", g_CrazyShopItems[item].name, g_CrazyShopItems[item].price, valuesString);
+	menu.SetTitle("[CrazyShop] %T\n%T\n%s", "FunModes_SettingsTitle", client, g_CrazyShopItems[item].name, "CrazyShop_Price", client, g_CrazyShopItems[item].price, valuesString);
 
-	menu.AddItem(NULL_STRING, "Change Price");
+	FormatEx(itemText, sizeof(itemText), "%T", "CrazyShop_ChangePrice", client);
+	menu.AddItem(NULL_STRING, itemText);
 
 	if (type == DATATYPE_AMOUNT || type == DATATYPE_BOTH)
 	{
-		char itemText[sizeof(CrazyShop_Item::amountName) + 20];
-		FormatEx(itemText, sizeof(itemText), "Change %s", g_CrazyShopItems[item].amountName);
+		FormatEx(itemText, sizeof(itemText), "%T", "CrazyShop_ChangeValue", client, amountName);
 
 		menu.AddItem(NULL_STRING, itemText);
 	}
 
 	if (type == DATATYPE_TIME || type == DATATYPE_BOTH)
-		menu.AddItem(NULL_STRING, "Change Time");
+	{
+		FormatEx(itemText, sizeof(itemText), "%T", "CrazyShop_ChangeTime", client);
+		menu.AddItem(NULL_STRING, itemText);
+	}
 
 	menu.ExitButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
@@ -997,7 +1138,7 @@ void CrazyShop_OpenItemAction(int client, int action)
 
 	if (action == 0)
 	{
-		menu.SetTitle("[CrazyShop] %s - Price\nCurrent Price: %d", item.name, item.price);
+		menu.SetTitle("[CrazyShop] %T\n%T", "CrazyShop_PriceTitle", client, item.name, "CrazyShop_CurrentPrice", client, item.price);
 
 		for (int i = item.price, count; i <= item.price * 2; i += item.price / 4)
 		{
@@ -1025,7 +1166,7 @@ void CrazyShop_OpenItemAction(int client, int action)
 
 	if (action == 2)
 	{
-		menu.SetTitle("[CrazyShop] %s - Time\nCurrent Time: %.2f", item.name, item.time);
+		menu.SetTitle("[CrazyShop] %T\n%T", "CrazyShop_TimeTitle", client, item.name, "CrazyShop_CurrentTime", client, item.time);
 
 		for (float f = item.time, count; f <= item.time * 2.0; f += item.time / 4.0)
 		{
@@ -1055,7 +1196,7 @@ void CrazyShop_OpenItemAction(int client, int action)
 	{
 		if (item.type == DATATYPE_TIME)
 		{
-			menu.SetTitle("[CrazyShop] %s - Time\nCurrent Time: %.2f", item.name, item.time);
+			menu.SetTitle("[CrazyShop] %T\n%T", "CrazyShop_TimeTitle", client, item.name, "CrazyShop_CurrentTime", client, item.time);
 
 			for (float f = item.time, count; f <= item.time * 2.0; f += item.time / 4.0)
 			{
@@ -1082,7 +1223,9 @@ void CrazyShop_OpenItemAction(int client, int action)
 		}
 		else
 		{
-			menu.SetTitle("[CrazyShop] %s - %s\nCurrent %s: %.2f", item.name, item.amountName, item.amountName, item.amount);
+			char amountName[64];
+			FormatEx(amountName, sizeof(amountName), "%T", item.amountName, client);
+			menu.SetTitle("[CrazyShop] %s - %s\n%T", item.name, amountName, "CrazyShop_CurrentValue", client, amountName, item.amount);
 
 			for (float f = item.amount, count; f <= item.amount * 2; f += item.amount / 4.0)
 			{
@@ -1154,9 +1297,10 @@ void CrazyShop_UpdateItemData(int client, int item, const char[] key, const char
 
 	KeyValues kv = new KeyValues("Items");
 
-	if (!kv.ImportFromFile(filePath))
+	if (!FunModes_LoadKV(kv, filePath))
 	{
-		CPrintToChat(client, "%s Sorry, no settings file was found, Changes will not be saved (Report this to the server manager).", THIS_MODE_INFO.tag);
+		LogError("[FunModes-CrazyShop] %s", g_sKvError);
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_NoSettingsFile");
 		delete kv;
 	}
 
@@ -1169,10 +1313,10 @@ void CrazyShop_UpdateItemData(int client, int item, const char[] key, const char
 		{
 			kv.SetString(key, value);
 			kv.Rewind();
-			kv.ExportToFile(filePath);
+			FunModes_SaveKV(kv, filePath);
 		}
 		else
-			CPrintToChat(client, "%s Sorry, the item is not in the settings file, changes will not be saved, (Report this to the server manager)", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ItemNotInFile");
 	}
 
 	delete kv;
@@ -1184,7 +1328,7 @@ void CrazyShop_UpdateItemData(int client, int item, const char[] key, const char
 	else
 		g_CrazyShopItems[item].time = StringToFloat(value);
 
-	CPrintToChat(client, "%s You have successfully changed {olive}%s {lightgreen}of %s {olive}to %s", THIS_MODE_INFO.tag, key, g_CrazyShopItems[item].name, value);
+	CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, key[0] == 'p' ? "CrazyShop_ChangedPrice" : (key[0] == 'a' ? "CrazyShop_ChangedAmount" : "CrazyShop_ChangedTime"), g_CrazyShopItems[item].name, value);
 }
 
 public Action Cmd_CrazyShopSettings(int client, int args)
@@ -1194,10 +1338,13 @@ public Action Cmd_CrazyShopSettings(int client, int args)
 
 	Menu menu = new Menu(Menu_CrazyShopSettings);
 
-	menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
+	menu.SetTitle("%T", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name);
 
-	menu.AddItem(NULL_STRING, "Show Cvars\n ");
-	menu.AddItem(NULL_STRING, "Manage Shop Items");
+	char buffer[128];
+	FormatEx(buffer, sizeof(buffer), "%T\n ", "FunModes_ShowCvars", client);
+	menu.AddItem(NULL_STRING, buffer);
+	FormatEx(buffer, sizeof(buffer), "%T", "CrazyShop_ManageItems", client);
+	menu.AddItem(NULL_STRING, buffer);
 
 	menu.ExitBackButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
@@ -1234,7 +1381,7 @@ Action Cmd_CrazyShopMenu(int client, int args)
 {
 	if (!THIS_MODE_INFO.isOn)
 	{
-		CReplyToCommand(client, "%s The CrazyShop Mode is currently OFF!", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ModeOff");
 		return Plugin_Handled;
 	}
 
@@ -1243,7 +1390,7 @@ Action Cmd_CrazyShopMenu(int client, int args)
 
 	if (g_bCrazyShop_DisableShop)
 	{
-		CReplyToCommand(client, "%s The shop is currently disabled!", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ShopDisabled");
 		return Plugin_Handled;
 	}
 
@@ -1255,7 +1402,7 @@ Action Cmd_CrazyShopMyItems(int client, int args)
 {
 	if (!THIS_MODE_INFO.isOn)
 	{
-		CReplyToCommand(client, "%s The CrazyShop Mode is currently OFF!", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ModeOff");
 		return Plugin_Handled;
 	}
 
@@ -1273,20 +1420,18 @@ void CrazyShop_OpenMenu(int client)
 
 	Menu menu = new Menu(Menu_CrazyShop);
 
-	menu.SetTitle("[CrazyShop] Items List\nYour credits: %d$", PLAYER_CREDITS(client));
+	menu.SetTitle("[CrazyShop] %T\n%T", "CrazyShop_ItemsList", client, "CrazyShop_YourCredits", client, PLAYER_CREDITS(client));
 
+	char item[128];
 	for (int i = 0; i < sizeof(g_CrazyShopItems); i++)
 	{
-		char team[10];
-		team = (g_CrazyShopItems[i].team == 0) ? "Zombies" : "Humans";
-
-		char[] item = new char[sizeof(CrazyShop_Item::name) + strlen(team)];
-		FormatEx(item, sizeof(CrazyShop_Item::name) + strlen(team), "%s - %d$ [%s]%s", g_CrazyShopItems[i].name, g_CrazyShopItems[i].price, team, i == (sizeof(g_CrazyShopItems) - 1) ? "\n " : "");
+		FormatEx(item, sizeof(item), "%T%s", (g_CrazyShopItems[i].team == 0) ? "CrazyShop_ShopItemZombies" : "CrazyShop_ShopItemHumans", client, g_CrazyShopItems[i].name, g_CrazyShopItems[i].price, i == (sizeof(g_CrazyShopItems) - 1) ? "\n " : "");
 
 		menu.AddItem(NULL_STRING, item, PLAYER_CREDITS(client) >= g_CrazyShopItems[i].price ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
 	}
 
-	menu.AddItem(NULL_STRING, "Gift 5 credits", PLAYER_CREDITS(client) >= 5 ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
+	FormatEx(item, sizeof(item), "%T", "CrazyShop_Gift", client);
+	menu.AddItem(NULL_STRING, item, PLAYER_CREDITS(client) >= 5 ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
 
 	menu.ExitButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
@@ -1312,14 +1457,14 @@ int Menu_CrazyShop(Menu menu, MenuAction action, int param1, int param2)
 
 			if (PLAYER_CREDITS(param1) < g_CrazyShopItems[param2].price)
 			{
-				CPrintToChat(param1, "%s You have insufficent credits to buy this item.", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_NotEnoughCredits");
 				return -1;
 			}
 
 			PLAYER_CREDITS(param1) -= g_CrazyShopItems[param2].price;
 			PLAYER_ITEM_COUNT(param1, param2) += 1;
-			CPrintToChat(param1, "%s You have successfully bought {olive}%s, {lightgreen}Type !myitems to activate it!", THIS_MODE_INFO.tag, g_CrazyShopItems[param2].name);
-			CPrintToChat(param1, "{lightgreen}You can also press the {olive}FlashLight {lightgreen}button to see your inventory!");
+			CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_Bought", g_CrazyShopItems[param2].name);
+			CPrintToChat(param1, "%t", "CrazyShop_FlashlightTip");
 			CrazyShop_OpenMenu(param1);
 		}
 	}
@@ -1331,7 +1476,7 @@ void CrazyShop_OpenGiftMenu(int client)
 {
 	Menu menu = new Menu(Menu_CrazyShop_Gift);
 
-	menu.SetTitle("[CrazyShop] Select Player to gift 5 credits");
+	menu.SetTitle("[CrazyShop] %T", "CrazyShop_GiftTitle", client);
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
@@ -1371,7 +1516,7 @@ int Menu_CrazyShop_Gift(Menu menu, MenuAction action, int param1, int param2)
 
 			if (PLAYER_CREDITS(param1) < 5)
 			{
-				CPrintToChat(param1, "%s You do not have 5 credits to gift.", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_GiftNotEnough");
 				return -1;
 			}
 
@@ -1381,14 +1526,14 @@ int Menu_CrazyShop_Gift(Menu menu, MenuAction action, int param1, int param2)
 			int target = GetClientOfUserId(StringToInt(userId));
 			if (!target)
 			{
-				CPrintToChat(param1, "%s Player is no longer available!", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "Player no longer available");
 				return -1;
 			}
 
 			PLAYER_CREDITS(target) += 5;
 			PLAYER_CREDITS(param1) -= 5;
-			CPrintToChat(param1, "%s You have gifted {olive}%N {lightgreen}5 credits, you are so generous!", THIS_MODE_INFO.tag, target);
-			CPrintToChat(target, "%s %N {olive}has gifted you 5 credits! What a generous man!", THIS_MODE_INFO.tag, param1);
+			CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_GiftSent", target);
+			CPrintToChat(target, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_GiftReceived", param1);
 		}
 	}
 
@@ -1405,7 +1550,7 @@ void CrazyShop_OpenAvailableItems(int client)
 
 	if (!IsPlayerAlive(client))
 	{
-		CPrintToChat(client, "%s you have to be alive to use this command!", THIS_MODE_INFO.tag);
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_MustBeAlive");
 		return;
 	}
 
@@ -1419,13 +1564,13 @@ void CrazyShop_OpenAvailableItems(int client)
 			if (menu == null)
 			{
 				menu = new Menu(Menu_AvailableItems);
-				menu.SetTitle("[CrazyShop] Your Available Items!");
+				menu.SetTitle("[CrazyShop] %T", "CrazyShop_AvailableItems", client);
 			}
 
 			if (menu)
 			{
-				char item[64];
-				FormatEx(item, sizeof(item), "%s - Activate", g_CrazyShopItems[i].name);
+				char item[96];
+				FormatEx(item, sizeof(item), "%T", "CrazyShop_ItemActivate", client, g_CrazyShopItems[i].name);
 
 				char data[3];
 				IntToString(i, data, sizeof(data));
@@ -1436,7 +1581,7 @@ void CrazyShop_OpenAvailableItems(int client)
 
 	if (!found)
 	{
-		CPrintToChat(client, "%s You have no available items!", THIS_MODE_INFO.tag);
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_NoItems");
 		return;
 	}
 
@@ -1463,13 +1608,13 @@ int Menu_AvailableItems(Menu menu, MenuAction action, int param1, int param2)
 
 			if (PLAYER_ITEM_COUNT(param1, itemNum) <= 0)
 			{
-				CPrintToChat(param1, "%s You do not have this item in your inventory", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_NotInInventory");
 				return 0;
 			}
 
 			if (!IsPlayerAlive(param1))
 			{
-				CPrintToChat(param1, "%s You have to be alive to activate items!", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_MustBeAliveActivate");
 				return -1;
 			}
 
@@ -1478,13 +1623,13 @@ int Menu_AvailableItems(Menu menu, MenuAction action, int param1, int param2)
 			bool isZombie = ZR_IsClientZombie(param1);
 			if (item.team == 0 && !isZombie)
 			{
-				CPrintToChat(param1, "%s This item is for zombies only!", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ZombiesOnly");
 				return -1;
 			}
 
 			if (item.team == 1 && isZombie)
 			{
-				CPrintToChat(param1, "%s This item is for humans only!", THIS_MODE_INFO.tag);
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_HumansOnly");
 				return -1;
 			}
 
@@ -1503,7 +1648,7 @@ void CrazyShop_Activate(int client, int itemNum)
 
 	if (PLAYER_ITEM_ACTIVE(client, itemNum))
 	{
-		CPrintToChat(client, "%s You cannot activate the same item again unless the old ones' effect ended", THIS_MODE_INFO.tag);
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_AlreadyActive");
 		return;
 	}
 
@@ -1518,7 +1663,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			int health = RoundToNearest(item.amount);
 			SetEntityHealth(client, GetClientHealth(client) + health);
 
-			CPrintToChat(client, "%s You have given yourself {olive}%d {lightgreen}more HP", THIS_MODE_INFO.tag, health);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_MoreHP", health);
 		}
 
 		// Infection Protection - Humans
@@ -1531,7 +1676,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_InfectionProtection, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_InfectionProtection, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 		}
 
 		// Super Weapon - Humans
@@ -1540,7 +1685,7 @@ void CrazyShop_Activate(int client, int itemNum)
 		#if defined _KnockbackRestrict_included_
 			if (KR_ClientStatus(client))
 			{
-				CPrintToChat(client, "%s You cannot use this item while you are kbanned!", THIS_MODE_INFO.tag);
+				CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_Kbanned");
 				return;
 			}
 		#endif
@@ -1577,7 +1722,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_SuperWeapon, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_SuperWeapon, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 		}
 
 		// Laser Protection - Humans
@@ -1590,7 +1735,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_LaserProtection, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_LaserProtection, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 		}
 
 		// Unlimited Ammo - Humans
@@ -1607,9 +1752,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_UnlimitedAmmo, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_UnlimitedAmmo, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You have activated unlimited Ammo, Go Hunt the Zombies!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_UnlimitedAmmo");
 		}
 
 		// Buy a smokegrenade
@@ -1626,7 +1771,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			int extra = given ? 0 : 1;
 			SET_GRENADES_COUNT(client, SMOKEGRENADE, GET_GRENADES_COUNT(client, SMOKEGRENADE) + extra);
 
-			CPrintToChat(client, "%s You have given yourself a smokegrenade! {olive}Freeze the zombies now!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_Smoke");
 		}
 
 		// Slow Beacon
@@ -1641,7 +1786,7 @@ void CrazyShop_Activate(int client, int itemNum)
 
 			CreateTimer(item.time, Timer_CrazyShop_SlowBeacon, userid, TIMER_FLAG_NO_MAPCHANGE);
 
-			CPrintToChat(client, "%s You have activated slow beacon, you can slow down the zombies if they got close to your beacon!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_SlowBeacon");
 		}
 
 		// More Speed - Zombies
@@ -1658,7 +1803,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(itemNum);
 			pack.WriteFloat(originalSpeed);
 
-			CreateTimer(item.time, Timer_CrazyShop_MoreSpeed, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_MoreSpeed, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 		}
 
 		// KB Protection - Zombies
@@ -1671,9 +1816,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_KBProtection, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_KBProtection, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You have activated KB protection, your knockback will be much less now!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_KBProtection");
 		}
 
 		// Lower Gravity - Zombies
@@ -1687,9 +1832,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_LowerGravity, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_LowerGravity, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You have been given lower gravity, use it wisely!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_LowerGravity");
 		}
 
 		// Hurting Machine - Zombies
@@ -1697,18 +1842,18 @@ void CrazyShop_Activate(int client, int itemNum)
 		{
 			if (g_iCrazyShopProps >= 2)
 			{
-				CPrintToChat(client, "%s Please wait until the older hurting machines die!", THIS_MODE_INFO.tag);
+				CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_WaitMachines");
 				return;
 			}
 
-			int userid = GetClientOfUserId(client);
+			int userid = GetClientUserId(client);
 			char propName[64];
 			FormatEx(propName, sizeof(propName), "%d_FM_PROP_%d_%d", RoundToNearest(item.amount), userid, GetGameTime());
 
 			int prop = CrazyShop_CreateProp(propName);
 			if (prop == -1)
 			{
-				CPrintToChat(client, "%s Failed to activate this item, try again later", THIS_MODE_INFO.tag);
+				CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_ActivateFailed");
 				return;
 			}
 
@@ -1718,7 +1863,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(userid);
 			pack.WriteCell(EntIndexToEntRef(prop));
 
-			CreateTimer(item.time, Timer_CrazyShop_HurtingMachine, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_HurtingMachine, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 		}
 
 		// Ignite Immunity - Zombies
@@ -1731,9 +1876,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_IgniteImmunity, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_IgniteImmunity, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You have activated ignite immunity, you won't be on fire for now!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_IgniteImmunity");
 		}
 
 		// Invisibility - Zombies
@@ -1749,9 +1894,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_Invisibility, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_Invisibility, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You are invisibile now, shhh!", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_Invisible");
 		}
 
 		// Human Pull - Zombies
@@ -1760,7 +1905,7 @@ void CrazyShop_Activate(int client, int itemNum)
 			int target = GetClientAimTarget(client);
 			if (target == -1 || !IsPlayerAlive(target) || !ZR_IsClientHuman(target))
 			{
-				CPrintToChat(client, "%s Canceling the activation of this item, please aim at a human!", THIS_MODE_INFO.tag);
+				CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_AimHuman");
 				return;
 			}
 
@@ -1772,9 +1917,9 @@ void CrazyShop_Activate(int client, int itemNum)
 			pack.WriteCell(GetClientUserId(client));
 			pack.WriteCell(itemNum);
 
-			CreateTimer(item.time, Timer_CrazyShop_Pull, pack, TIMER_FLAG_NO_MAPCHANGE);
+			CreateTimer(item.time, Timer_CrazyShop_Pull, pack, TIMER_FLAG_NO_MAPCHANGE | TIMER_DATA_HNDL_CLOSE);
 
-			CPrintToChat(client, "%s You are now pulling a human xD", THIS_MODE_INFO.tag);
+			CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "CrazyShop_Pulling");
 		}
 	}
 
@@ -1793,13 +1938,9 @@ Action Timer_CrazyShop_InfectionProtection(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_TEMP_VAR(client, infectionProtect) = false;
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
@@ -1813,13 +1954,9 @@ Action Timer_CrazyShop_SuperWeapon(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_TEMP_VAR(client, superWeaponName)[0] = '\0';
 	PLAYER_TEMP_VAR(client, superWeapon) = false;
@@ -1847,13 +1984,9 @@ Action Timer_CrazyShop_LaserProtection(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 
 	PLAYER_TEMP_VAR(client, laserProtect) = false;
@@ -1867,13 +2000,9 @@ Action Timer_CrazyShop_UnlimitedAmmo(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 	PLAYER_TEMP_VAR(client, unlimitedAmmo) = false;
@@ -1985,18 +2114,13 @@ Action Timer_CrazyShop_MoreSpeed(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
 	float speed = pack.ReadFloat();
 
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 	SetEntProp(client, Prop_Send, "m_iProgressBarDuration", 0);
-
-	delete pack;
 
 	if (!THIS_MODE_INFO.isOn || g_bRoundEnd)
 		return Plugin_Stop;
@@ -2011,13 +2135,9 @@ Action Timer_CrazyShop_KBProtection(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_TEMP_VAR(client, kbProtect) = false;
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
@@ -2031,13 +2151,9 @@ Action Timer_CrazyShop_LowerGravity(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	SetEntityGravity(client, 1.0);
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
@@ -2051,13 +2167,9 @@ Action Timer_CrazyShop_IgniteImmunity(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 	PLAYER_TEMP_VAR(client, igniteImmunity) = false;
@@ -2071,13 +2183,9 @@ Action Timer_CrazyShop_Invisibility(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 
@@ -2092,13 +2200,9 @@ Action Timer_CrazyShop_Pull(Handle timer, DataPack pack)
 	pack.Reset();
 	int client = GetClientOfUserId(pack.ReadCell());
 	if (!client)
-	{
-		delete pack;
 		return Plugin_Stop;
-	}
 
 	int itemNum = pack.ReadCell();
-	delete pack;
 
 	PLAYER_ITEM_ACTIVE(client, itemNum) = false;
 	int target = PLAYER_TEMP_VAR(client, grabbedTarget);
@@ -2127,11 +2231,15 @@ void CrazyShop_StartGrab(int client, int target)
 	PLAYER_TEMP_VAR(client, originalTargetMaxSpeed) = GetEntPropFloat(target, Prop_Send, "m_flMaxspeed");
 	SetEntPropFloat(target, Prop_Send, "m_flMaxspeed", 0.01);
 
-	CreateTimer(0.05, CrazyShop_Timer_Grabbing, client, TIMER_REPEAT);
+	CreateTimer(0.05, CrazyShop_Timer_Grabbing, GetClientUserId(client), TIMER_REPEAT);
 }
 
-Action CrazyShop_Timer_Grabbing(Handle timer, int client)
+Action CrazyShop_Timer_Grabbing(Handle timer, int userid)
 {
+	int client = GetClientOfUserId(userid);
+	if (!client)
+		return Plugin_Stop;
+
 	int itemNum = 13;
 	if (!PLAYER_ITEM_ACTIVE(client, itemNum))
 		return Plugin_Stop;
@@ -2176,8 +2284,6 @@ Action Timer_CrazyShop_HurtingMachine(Handle timer, DataPack pack)
 
 	int client = GetClientOfUserId(pack.ReadCell());
 	int prop = EntRefToEntIndex(pack.ReadCell());
-
-	delete pack;
 
 	g_iCrazyShopProps--;
 
@@ -2293,8 +2399,10 @@ public Action ZR_OnClientInfect(int &client, int &attacker, bool &motherInfect)
 #undef THIS_MODE_DB
 #undef CRAZYSHOP_DB_NAME
 #undef PLAYER_CREDITS
+#undef PLAYER_CREDITS_OG
 #undef PLAYER_ITEM_COUNT
 #undef PLAYER_ITEM_ACTIVE
 #undef DAMAGE_DEALT
 #undef PLAYER_IN_DB
+#undef PLAYER_LOADED
 #undef PLAYER_RESET

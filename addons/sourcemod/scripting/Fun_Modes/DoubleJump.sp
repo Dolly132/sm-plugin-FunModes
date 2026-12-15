@@ -35,6 +35,7 @@ public void OnPluginStart_DoubleJump()
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_CHAOS;
 
 	RegAdminCmd("sm_fm_doublejump", Cmd_DoubleJumpToggle, ADMFLAG_CONVARS);
 	RegAdminCmd("sm_doublejump_settings", Cmd_DoubleJumpSettings, ADMFLAG_CONFIG);
@@ -42,7 +43,7 @@ public void OnPluginStart_DoubleJump()
 	DECLARE_FM_CVAR(
 		DOUBLEJUMP_CONVAR_BOOST, "sm_doublejump_boost",
 		"260.0", "Vertical boost applied to double jump",
-		("150.0,260.0,300.0,320.0"), CONVAR_FLOAT
+		("150.0,260.0,300.0,350.0,450.0"), CONVAR_FLOAT
 	);
 	THIS_MODE_INFO.cvars[DOUBLEJUMP_CONVAR_BOOST].HookChange(DoubleJump_OnConVarChange);
 
@@ -139,60 +140,67 @@ public Action Cmd_DoubleJumpToggle(int client, int args)
 {
 	if (!g_bDoubleJump_Enabled)
 	{
-		CReplyToCommand(client, "%s DoubleJump disabled", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+	THIS_MODE_INFO.byRoulette = false;
 
 	CPrintToChatAll(
-		"%s DoubleJump is now %s",
+		"%s %t",
 		THIS_MODE_INFO.tag,
-		THIS_MODE_INFO.isOn ? "Enabled" : "Disabled"
+		THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff",
+		THIS_MODE_INFO.name
 	);
 
 	if (THIS_MODE_INFO.isOn)
 	{
 		CPrintToChatAll(
-			"%s Humans: %s | Zombies: %s",
+			"%s %t",
 			THIS_MODE_INFO.tag,
-			g_bDoubleJump_Humans ? "Enabled" : "Disabled",
-			g_bDoubleJump_Zombies ? "Enabled" : "Disabled"
+			g_bDoubleJump_Humans ? (g_bDoubleJump_Zombies ? "DoubleJump_TeamsBoth" : "DoubleJump_TeamsHumans")
+				: (g_bDoubleJump_Zombies ? "DoubleJump_TeamsZombies" : "DoubleJump_TeamsNone")
 		);
 	}
 
 	return Plugin_Handled;
 }
 
-public void OnPlayerRunCmdPost_DoubleJump(int client, int buttons, int impulse)
+/* Before the movement runs: on the tick of the normal jump the player is still on the ground, so only a new press in the air uses an extra jump */
+public void OnPlayerRunCmd_DoubleJump(int client, int &buttons, float vel[3], bool &changed)
 {
-	#pragma unused impulse
+	static bool wasJump[MAXPLAYERS+1];
+	static int jumps[MAXPLAYERS+1];
 
-	if (!THIS_MODE_INFO.isOn || !IsPlayerAlive(client))
+	bool pressedBefore = wasJump[client];
+	bool pressingJump = !!(buttons & IN_JUMP);
+	wasJump[client] = pressingJump;
+
+	if (!IsPlayerAlive(client))
 		return;
 
 	bool isHuman = GetClientTeam(client) == CS_TEAM_CT;
 	bool isZombie = GetClientTeam(client) == CS_TEAM_T;
 
-	if ((isHuman && !g_bDoubleJump_Humans)
-	|| (isZombie && !g_bDoubleJump_Zombies))
+	if (!((isHuman && g_bDoubleJump_Humans) || (isZombie && g_bDoubleJump_Zombies)))
 		return;
 
-	static bool wasJump[MAXPLAYERS+1];
-	static int jumps[MAXPLAYERS+1];
-
-	bool onGround = !!(GetEntityFlags(client) & FL_ONGROUND);
-	bool pressingJump = !!(buttons & IN_JUMP);
-
-	if (onGround)
+	int flags = GetEntityFlags(client);
+	if (flags & FL_ONGROUND)
+	{
 		jumps[client] = 0;
+		return;
+	}
 
-	else if (!wasJump[client]
-	&& pressingJump
-	&& jumps[client]++ <= g_iDoubleJump_MaxJumps)
-		ApplyNewJump(client);
+	if (!pressingJump || pressedBefore || jumps[client] >= g_iDoubleJump_MaxJumps)
+		return;
 
-	wasJump[client] = pressingJump;
+	if (GetEntityMoveType(client) == MOVETYPE_LADDER || (flags & FL_INWATER))
+		return;
+
+	jumps[client]++;
+	ApplyNewJump(client);
 }
 
 public void ApplyNewJump(int client)
@@ -210,9 +218,11 @@ public Action Cmd_DoubleJumpSettings(int client, int args)
 {
 	Menu menu = new Menu(Menu_DoubleJumpSettings);
 
-	menu.SetTitle("%s Settings", THIS_MODE_INFO.name);
+	menu.SetTitle("%T", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name);
 
-	menu.AddItem(NULL_STRING, "Show Cvars");
+	char buffer[128];
+	FormatEx(buffer, sizeof(buffer), "%T", "FunModes_ShowCvars", client);
+	menu.AddItem(NULL_STRING, buffer);
 
 	menu.ExitBackButton = true;
 

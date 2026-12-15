@@ -12,6 +12,7 @@
 
 #undef THIS_MODE_NAME
 #define THIS_MODE_NAME "RLGL"
+#define RLGL_DISPLAY_NAME "Red Light Green Light"
 
 static int g_iRLGLIndex = -1;
 
@@ -22,15 +23,21 @@ static int g_iRLGLIndex = -1;
 #define THIS_MODE_INFO g_ModesInfo[THIS_MODE_INDEX]
 
 bool g_bEnableDetecting;
+float g_fRLGLRedSince;
+
+/* Walking, strafing or jumping counts as moving (keys, not speed, so elevators and moving platforms don't count) */
+#define RLGL_MOVE_KEYS (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP)
 
 char countDownPath[PLATFORM_MAX_PATH];
 
 float g_fOriginalSpeed[MAXPLAYERS + 1];
+int g_iRLGLTimePassed;             // seconds of the red light warning so far
 
 /* Timers */
 Handle g_hRLGLTimer;
 Handle g_hRLGLDetectTimer;
 Handle g_hRLGLWarningTimer;
+Handle g_hRLGL_Hud;               // this mode's own text slot
 
 #define RLGL_CONVAR_TIME_BETWEEN_DAMAGE         0
 #define RLGL_CONVAR_FREEZE_TIME                 1
@@ -41,6 +48,8 @@ Handle g_hRLGLWarningTimer;
 #define RLGL_CONVAR_ZOMBIES_SPEED               6
 #define RLGL_CONVAR_COUNTDOWN_FOLDER            7
 #define RLGL_CONVAR_TOGGLE                      8
+#define RLGL_CONVAR_GRACE                       9
+#define RLGL_CONVAR_EVERYONE                    10
 
 float g_fRLGL_TimeBetweenDamage;
 float g_fRLGL_FreezeTime;
@@ -50,14 +59,18 @@ float g_fRLGL_Damage;
 float g_fRLGL_WarningTime;
 float g_fRLGL_ZombieSpeed;
 bool g_bRLGL_Enabled;
+float g_fRLGL_Grace;
+bool g_bRLGL_Everyone;
 
 public void OnPluginStart_RLGL()
 {
 	// Important, this must be first before filling any other mode info!
 	FUNMODES_REGISTER_MODE()
+	g_hRLGL_Hud = CreateModeHud();
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_GAMES;
 
 	RegAdminCmd("sm_fm_rlgl", Cmd_RLGLToggle, ADMFLAG_CONVARS, "Enable/Disable RedLightGreenLight mode.");
 	RegAdminCmd("sm_rlgl_settings", Cmd_RLGLSettings, ADMFLAG_CONVARS, "Open RLGL Settings Menu");
@@ -125,6 +138,20 @@ public void OnPluginStart_RLGL()
 	);
 	THIS_MODE_INFO.cvars[RLGL_CONVAR_TOGGLE].HookChange(RLGL_OnConVarChange);
 
+	DECLARE_FM_CVAR(
+		RLGL_CONVAR_GRACE, "sm_rlgl_grace",
+		"0.6", "Seconds the players have to stop once the red light is on",
+		("0.0,0.3,0.6,1.0"), CONVAR_FLOAT
+	);
+	THIS_MODE_INFO.cvars[RLGL_CONVAR_GRACE].HookChange(RLGL_OnConVarChange);
+
+	DECLARE_FM_CVAR(
+		RLGL_CONVAR_EVERYONE, "sm_rlgl_everyone",
+		"0", "The zombies have to stop moving on red light too",
+		("0,1"), CONVAR_BOOL
+	);
+	THIS_MODE_INFO.cvars[RLGL_CONVAR_EVERYONE].HookChange(RLGL_OnConVarChange);
+
 	THIS_MODE_INFO.enableIndex = RLGL_CONVAR_TOGGLE;
 }
 
@@ -140,6 +167,8 @@ public void InitCvarsValues_RLGL()
 	g_fRLGL_WarningTime = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_WARNING_TIME, Float);
 	g_fRLGL_ZombieSpeed = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_ZOMBIES_SPEED, Float);
 	g_bRLGL_Enabled = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_TOGGLE, Bool);
+	g_fRLGL_Grace = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_GRACE, Float);
+	g_bRLGL_Everyone = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_EVERYONE, Bool);
 
 	countDownPath = _FUNMODES_CVAR_GET_VALUE(modeIndex, RLGL_CONVAR_COUNTDOWN_FOLDER, String);
 }
@@ -175,18 +204,26 @@ void RLGL_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue, co
 		case RLGL_CONVAR_TOGGLE:
 		{
 			bool val = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
-			if (THIS_MODE_INFO.isOn)
-				CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, val, THIS_MODE_INFO.index);
+			if (THIS_MODE_INFO.isOn && !val)
+			{
+				CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, false, THIS_MODE_INFO.index);
+				RLGL_Stop();
+			}
 
 			g_bRLGL_Enabled = val;
 		}
+
+		case RLGL_CONVAR_GRACE:
+			g_fRLGL_Grace = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Float);
+
+		case RLGL_CONVAR_EVERYONE:
+			g_bRLGL_Everyone = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
 	}
 }
 
 public void OnMapStart_RLGL()
 {
 	countDownPath = _FUNMODES_CVAR_GET_VALUE(THIS_MODE_INFO.index, RLGL_CONVAR_COUNTDOWN_FOLDER, String);
-	PrintToChatAll("countdown path: %s", countDownPath);
 	for (int i = 1; i <= RoundToNearest(g_fRLGL_WarningTime); i++)
 	{
 		char sndPath[PLATFORM_MAX_PATH];
@@ -224,18 +261,32 @@ public void ZR_OnClientInfected_RLGL(int client)
 	if (g_fRLGL_ZombieSpeed <= 0.0)
 		return;
 
-	g_fOriginalSpeed[client] = GetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue");
-	SetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue", g_fRLGL_ZombieSpeed);
+	SetSpeedMult(client, THIS_MODE_INDEX, g_fRLGL_ZombieSpeed);
 }
 
 public void Event_RoundStart_RLGL()
+{
+	RLGL_Stop();
+
+	if (THIS_MODE_INFO.isOn)
+		StartRLGLTimer();
+}
+
+/* No red light during the round end screen */
+public void Event_RoundEnd_RLGL()
+{
+	RLGL_Stop();
+}
+
+/* Stops the cycle: back to green, zombies at their own speed */
+void RLGL_Stop()
 {
 	delete g_hRLGLWarningTimer;
 	delete g_hRLGLTimer;
 	delete g_hRLGLDetectTimer;
 
-	if (THIS_MODE_INFO.isOn)
-		StartRLGLTimer();
+	g_bEnableDetecting = false;
+	SetZombiesSpeed(1.0);
 }
 
 void ApplyFade(const char[] sColor)
@@ -302,26 +353,20 @@ public Action Cmd_RLGLToggle(int client, int args)
 
 	if (!g_bRLGL_Enabled)
 	{
-		CReplyToCommand(client, "%s RLGL mode is currently disabled!", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", RLGL_DISPLAY_NAME);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
-	CPrintToChatAll("%s Red Light Green Light is now {olive}%s{lightgreen}.", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "Enabled" : "Disabled");
+	THIS_MODE_INFO.byRoulette = false;
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff", RLGL_DISPLAY_NAME);
 
-	delete g_hRLGLTimer;
-	delete g_hRLGLDetectTimer;
-	delete g_hRLGLWarningTimer;
+	RLGL_Stop();
 
 	if (THIS_MODE_INFO.isOn)
 	{
 		FunModes_HookEvent(g_bEvent_RoundStart, "round_start", Event_RoundStart);
 		StartRLGLTimer();
-	}
-	else
-	{
-		g_bEnableDetecting = false;
-		SetZombiesSpeed(1.0);
 	}
 
 	return Plugin_Handled;
@@ -331,9 +376,17 @@ Action RLGL_Timer(Handle timer)
 {
 	g_hRLGLTimer = null;
 
-	if (!THIS_MODE_INFO.isOn)
+	if (!THIS_MODE_INFO.isOn || !g_bRoundLive)
 		return Plugin_Stop;
 
+	// No red light before the zombies are out
+	if (!g_bZombiesSeen)
+	{
+		StartRLGLTimer();
+		return Plugin_Stop;
+	}
+
+	g_iRLGLTimePassed = 0;
 	delete g_hRLGLWarningTimer;
 	g_hRLGLWarningTimer = CreateTimer(1.0, RLGL_Warning_Timer, _, TIMER_FLAG_NO_MAPCHANGE | TIMER_REPEAT);
 
@@ -350,13 +403,10 @@ Action RLGL_Warning_Timer(Handle timer)
 		return Plugin_Stop;
 	}
 
-	static int timePassed;
-
 	char sMessage[256];
-	FormatEx(sMessage, sizeof(sMessage), "Warning: Red Light is coming in %d seconds, Do not move after that", (RoundToNearest(g_fRLGL_WarningTime) - timePassed));
 
 	char numStr[3];
-	IntToString(RoundToNearest(g_fRLGL_WarningTime) - timePassed, numStr, sizeof(numStr));
+	IntToString(RoundToNearest(g_fRLGL_WarningTime) - g_iRLGLTimePassed, numStr, sizeof(numStr));
 
 	char sndPath[PLATFORM_MAX_PATH];
 	strcopy(sndPath, sizeof(sndPath), countDownPath);
@@ -372,24 +422,26 @@ Action RLGL_Warning_Timer(Handle timer)
 		if (!IsClientInGame(i))
 			continue;
 
-		SendHudText(i, sMessage, _, 0);
+		FormatEx(sMessage, sizeof(sMessage), "%T", "RedLightGreenLight_Warning", i, (RoundToNearest(g_fRLGL_WarningTime) - g_iRLGLTimePassed));
+		SendHudText(i, sMessage, _, 0, HUD_Y_RLGL, g_hRLGL_Hud);
 		if (playSnd)
 			EmitSoundToClient(i, sndPath);
 	}
 
-	timePassed++;
+	g_iRLGLTimePassed++;
 
-	if (timePassed > RoundToNearest(g_fRLGL_WarningTime))
+	if (g_iRLGLTimePassed > RoundToNearest(g_fRLGL_WarningTime))
 	{
 		ApplyFade("Red");
 		g_bEnableDetecting = true;
+		g_fRLGLRedSince = GetGameTime();
 
 		if (g_fRLGL_ZombieSpeed > 0.0)
 			SetZombiesSpeed(g_fRLGL_ZombieSpeed);
 
 		CreateTimer(g_fRLGL_FreezeTime, RLGL_Detect_Time_Timer, _, TIMER_FLAG_NO_MAPCHANGE);
 
-		timePassed = 0;
+		g_iRLGLTimePassed = 0;
 		g_hRLGLWarningTimer = null;
 
 		delete g_hRLGLDetectTimer;
@@ -409,9 +461,17 @@ Action RLGL_Detect_Timer(Handle timer)
 		return Plugin_Stop;
 	}
 
+	// A moment to react when it turns red
+	if (GetGameTime() < g_fRLGLRedSince + g_fRLGL_Grace)
+		return Plugin_Continue;
+
+	char sMessage[128];
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!IsClientInGame(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_CT)
+		if (!IsClientInGame(i) || !IsPlayerAlive(i))
+			continue;
+
+		if (GetClientTeam(i) != CS_TEAM_CT && !(g_bRLGL_Everyone && GetClientTeam(i) == CS_TEAM_T))
 			continue;
 
 		MoveType moveType = GetEntityMoveType(i);
@@ -419,10 +479,11 @@ Action RLGL_Detect_Timer(Handle timer)
 			continue;
 
 		int buttons = GetClientButtons(i);
-		if (buttons & (IN_WALK | IN_BACK | IN_FORWARD | IN_RIGHT | IN_LEFT | IN_JUMP))
+		if (buttons & RLGL_MOVE_KEYS)
 		{
 			SDKHooks_TakeDamage(i, 0, 0, g_fRLGL_Damage);
-			SendHudText(i, "STOP MOVING ITS A RED LIGHT!!!", _, 1);
+			FormatEx(sMessage, sizeof(sMessage), "%T", "RedLightGreenLight_StopMoving", i);
+			SendHudText(i, sMessage, _, 1, HUD_Y_RLGL, g_hRLGL_Hud);
 		}
 	}
 
@@ -440,33 +501,35 @@ Action RLGL_Detect_Time_Timer(Handle timer)
 
 	delete g_hRLGLDetectTimer;
 
+	char sMessage[128];
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_CT)
 			continue;
 
-		SendHudText(i, "YOU CAN MOVE NOW, ITS A GREEN LIGHT!", _, 2);
+		FormatEx(sMessage, sizeof(sMessage), "%T", "RedLightGreenLight_CanMove", i);
+		SendHudText(i, sMessage, _, 2, HUD_Y_RLGL, g_hRLGL_Hud);
 	}
 
 	return Plugin_Continue;
 }
 
+/* Through the shared speed stacking, so the zombie class speed and the other modes' speeds are kept. 1.0 = back to normal */
 public void SetZombiesSpeed(float val)
 {
+	if (val == 1.0)
+	{
+		ResetModeMults(THIS_MODE_INDEX);
+		return;
+	}
+
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!IsClientInGame(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_T)
+		if (!IsClientInGame(i) || !IsPlayerAlive(i) || !ZR_IsClientZombie(i))
 			continue;
 
-		g_fOriginalSpeed[i] = (val == 1.0) ? 0.0 : GetEntPropFloat(i, Prop_Data, "m_flLaggedMovementValue");
-		float thisVal = (val == 1.0) ? g_fOriginalSpeed[i] : val;
-
-		if (thisVal == 0.0)
-			thisVal = 1.0;
-
-		SetEntPropFloat(i, Prop_Data, "m_flLaggedMovementValue", thisVal);
-		CPrintToChat(i, "%s Your speed has been changed to {olive}%.2f", THIS_MODE_INFO.tag, thisVal);
-		CPrintToChat(i, "%s This is a part of {olive}Red Light Green Light.{white} An admin decided to have this kicker.", THIS_MODE_INFO.tag);
+		SetSpeedMult(i, THIS_MODE_INDEX, val);
+		CPrintToChat(i, "%s %t", THIS_MODE_INFO.tag, "RedLightGreenLight_ZombiesSlowed", val);
 	}
 }
 
@@ -491,9 +554,11 @@ public Action Cmd_RLGLSettings(int client, int args)
 
 	Menu menu = new Menu(Menu_RLGLSettings);
 
-	menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
+	menu.SetTitle("%T", "FunModes_SettingsTitle", client, RLGL_DISPLAY_NAME);
 
-	menu.AddItem(NULL_STRING, "Show Cvars\n");
+	char buffer[64];
+	FormatEx(buffer, sizeof(buffer), "%T\n", "FunModes_ShowCvars", client);
+	menu.AddItem(NULL_STRING, buffer);
 
 	menu.ExitBackButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);

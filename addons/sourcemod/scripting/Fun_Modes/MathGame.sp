@@ -27,36 +27,46 @@ static int g_iMathGameIndex = -1;
 #define MATHGAME_CONVAR_EASY_DAMAGE             3
 #define MATHGAME_CONVAR_MEDIUM_DAMAGE           4
 #define MATHGAME_CONVAR_HARD_DAMAGE             5
-#define MATHGAME_CONVAR_INCLUDE_ZOMBIE          6
-#define MATHGAME_CONVAR_MAX_TRIES               7
-#define MATHGAME_CONVAR_TIME_DELAY              8
-#define MATHGAME_CONVAR_TOGGLE                  9
+#define MATHGAME_CONVAR_TIME_DELAY              6
+#define MATHGAME_CONVAR_TOGGLE                  7
+#define MATHGAME_CONVAR_REWARD                  8
+#define MATHGAME_CONVAR_SAME                    9
+
+#define MATHGAME_REWARD_NONE 0
+#define MATHGAME_REWARD_HP25 1
+#define MATHGAME_REWARD_HP50 2
+#define MATHGAME_REWARD_HE   3
 
 Handle g_hMathGameTimer;
 Handle g_hMathGameTimerRepeat;
 Handle g_hMathGameTimerDelay;
+Handle g_hMathGame_Hud;               // this mode's own text slot
 
 bool g_bMathGameHasQuestion[MAXPLAYERS + 1];
 int g_iMathGameAnswer[MAXPLAYERS + 1];
-int g_iMathGameFailedAnswers[MAXPLAYERS + 1];
-bool g_bMathGameDisableRespawn[MAXPLAYERS + 1];
 char g_sMathGameQuestion[MAXPLAYERS + 1][32];
 int g_iMathGameTime;
 
 float g_fMathGame_TimerIntervals[3];
 float g_fMathGame_Damages[3];
-bool g_bMathGame_IncludeZombies;
-int g_iMathGame_MaxTries;
 float g_fMathGame_TimeDelay;
 bool g_bMathGame_Enabled;
+int g_iMathGame_Reward;
+bool g_bMathGame_Same;
+
+/* The question everyone gets when they all get the same one */
+int g_iMathGameSharedNumbers[2];
+char g_sMathGameSharedOper[2];
 
 public void OnPluginStart_MathGame()
 {
 	// Important, this must be first before filling any other mode info!
 	FUNMODES_REGISTER_MODE()
+	g_hMathGame_Hud = CreateModeHud();
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_GAMES;
 
 	RegAdminCmd("sm_fm_mathgame", Cmd_MathGameToggle, ADMFLAG_CONVARS, "Turn MathGame Mode On/Off");
 	RegAdminCmd("sm_mathgame_settings", Cmd_MathGameSettings, ADMFLAG_CONVARS, "Open MathGame Sttings Menu");
@@ -104,20 +114,6 @@ public void OnPluginStart_MathGame()
 	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_HARD_DAMAGE].HookChange(MathGame_OnConVarChange);
 
 	DECLARE_FM_CVAR(
-		MATHGAME_CONVAR_INCLUDE_ZOMBIE, "sm_mathgame_include_zombies",
-		"0", "Include zombies to the math game (1 = Enabled, 0 = Disabled)",
-		("0,1"), CONVAR_BOOL
-	);
-	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_INCLUDE_ZOMBIE].HookChange(MathGame_OnConVarChange);
-
-	DECLARE_FM_CVAR(
-		MATHGAME_CONVAR_MAX_TRIES, "sm_mathgame_max_tries",
-		"3", "How many failed tries for zombies to answer question until they can never respawn again?",
-		("1,2,3,4,5"), CONVAR_INT
-	);
-	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_MAX_TRIES].HookChange(MathGame_OnConVarChange);
-
-	DECLARE_FM_CVAR(
 		MATHGAME_CONVAR_TIME_DELAY, "sm_mathgame_time_delay",
 		"15.0", "The delayed time after each math question",
 		("15.0,20.0,30.0,35.0"), CONVAR_FLOAT
@@ -130,6 +126,20 @@ public void OnPluginStart_MathGame()
 		("0,1"), CONVAR_BOOL
 	);
 	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_TOGGLE].HookChange(MathGame_OnConVarChange);
+
+	DECLARE_FM_CVAR(
+		MATHGAME_CONVAR_REWARD, "sm_mathgame_reward",
+		"0", "Reward for a right answer [0 = nothing 1 = +25 HP 2 = +50 HP 3 = HE grenade]",
+		("0,1,2,3"), CONVAR_INT
+	);
+	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_REWARD].HookChange(MathGame_OnConVarChange);
+
+	DECLARE_FM_CVAR(
+		MATHGAME_CONVAR_SAME, "sm_mathgame_same",
+		"0", "Everyone gets the same question (else each player their own)",
+		("0,1"), CONVAR_BOOL
+	);
+	THIS_MODE_INFO.cvars[MATHGAME_CONVAR_SAME].HookChange(MathGame_OnConVarChange);
 
 	THIS_MODE_INFO.enableIndex = MATHGAME_CONVAR_TOGGLE;
 }
@@ -146,10 +156,10 @@ public void InitCvarsValues_MathGame()
 	g_fMathGame_Damages[1] = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_MEDIUM_DAMAGE, Float);
 	g_fMathGame_Damages[2] = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_HARD_DAMAGE, Float);
 
-	g_bMathGame_IncludeZombies = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_INCLUDE_ZOMBIE, Bool);
-	g_iMathGame_MaxTries = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_MAX_TRIES, Int);
 	g_fMathGame_TimeDelay = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_TIME_DELAY, Float);
 	g_bMathGame_Enabled = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_TOGGLE, Bool);
+	g_iMathGame_Reward = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_REWARD, Int);
+	g_bMathGame_Same = _FUNMODES_CVAR_GET_VALUE(modeIndex, MATHGAME_CONVAR_SAME, Bool);
 }
 
 void MathGame_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue, const char[] newValue)
@@ -174,12 +184,6 @@ void MathGame_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue
 		case MATHGAME_CONVAR_HARD_DAMAGE:
 			g_fMathGame_Damages[2] = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Float);
 
-		case MATHGAME_CONVAR_INCLUDE_ZOMBIE:
-			g_bMathGame_IncludeZombies = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
-
-		case MATHGAME_CONVAR_MAX_TRIES:
-			g_iMathGame_MaxTries = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Int);
-
 		case MATHGAME_CONVAR_TIME_DELAY:
 			g_fMathGame_TimeDelay = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Float);
 
@@ -191,6 +195,12 @@ void MathGame_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue
 
 			g_bMathGame_Enabled = val;
 		}
+
+		case MATHGAME_CONVAR_REWARD:
+			g_iMathGame_Reward = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Int);
+
+		case MATHGAME_CONVAR_SAME:
+			g_bMathGame_Same = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
 	}
 }
 
@@ -206,8 +216,6 @@ public void OnMapEnd_MathGame()
 public void OnClientPutInServer_MathGame(int client)
 {
 	g_bMathGameHasQuestion[client] = false;
-	g_iMathGameFailedAnswers[client] = 0;
-	g_bMathGameDisableRespawn[client] = false;
 }
 
 public void Event_RoundStart_MathGame()
@@ -220,11 +228,15 @@ public void Event_RoundStart_MathGame()
 	delete g_hMathGameTimerDelay;
 
 	MathGame_ResetPlayers();
-	CreateTimer(30.0, Timer_StartMathGame, _, TIMER_FLAG_NO_MAPCHANGE);
+
+	// Kept in the delay timer, so a second round start (or the roulette) doesn't stack another one
+	g_hMathGameTimerDelay = CreateTimer(30.0, Timer_StartMathGame, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
 Action Timer_StartMathGame(Handle timer)
 {
+	g_hMathGameTimerDelay = null;
+
 	if (!THIS_MODE_INFO.isOn)
 		return Plugin_Stop;
 
@@ -232,38 +244,33 @@ Action Timer_StartMathGame(Handle timer)
 	return Plugin_Stop;
 }
 
-public Action ZR_OnClientRespawn(int &client, ZR_RespawnCondition &condition)
-{
-	if (!THIS_MODE_INFO.isOn)
-		return Plugin_Continue;
-
-	if (condition != ZR_Respawn_Zombie)
-		return Plugin_Continue;
-
-	if (!g_bMathGameDisableRespawn[client])
-		return Plugin_Continue;
-
-	return Plugin_Handled;
-}
-
 public Action Cmd_MathGameToggle(int client, int args)
 {
 	if (!g_bMathGame_Enabled)
 	{
-		CReplyToCommand(client, "%s MathGame Mode is currently Disabled", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+	THIS_MODE_INFO.byRoulette = false;
 
-	CPrintToChatAll("%s MathGame Mode is now %s!", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "On" : "Off");
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff", THIS_MODE_INFO.name);
 
 	if (THIS_MODE_INFO.isOn)
 	{
 		MathGame_ResetPlayers();
 		FunModes_HookEvent(g_bEvent_RoundStart, "round_start", Event_RoundStart);
 		FunModes_HookEvent(g_bEvent_RoundEnd, "round_end", Event_RoundEnd);
-		MathGame_Ask();
+
+		// The Event Roulette turns it on at round start, where the round start's delayed first question takes over
+		if (g_bSkipRestartRound)
+		{
+			delete g_hMathGameTimerDelay;
+			g_hMathGameTimerDelay = CreateTimer(30.0, Timer_StartMathGame, _, TIMER_FLAG_NO_MAPCHANGE);
+		}
+		else
+			MathGame_Ask();
 	}
 	else
 	{
@@ -276,53 +283,68 @@ public Action Cmd_MathGameToggle(int client, int args)
 	return Plugin_Handled;
 }
 
-public Action OnClientSayCommand(int client, const char[] command, const char[] args)
+public void OnClientSayCommand_MathGame(int client, const char[] args, Action &result)
 {
-	#pragma unused command
-	if (!THIS_MODE_INFO.isOn)
-		return Plugin_Continue;
-
 	if (!g_bMathGameHasQuestion[client])
-		return Plugin_Continue;
+		return;
 
 	if (!IsCharNumeric(args[0]) && args[0] != '-' && args[0] != '+')
-		return Plugin_Continue;
+		return;
 
 	int num;
 	if (!StringToIntEx(args, num))
-		return Plugin_Continue;
+		return;
 
 	if (num == g_iMathGameAnswer[client])
 	{
-		CPrintToChat(client, "%s Congratuations, you have answered the math question, nothing bad will hurt you now!", THIS_MODE_INFO.tag);
-		CPrintToChatAll("%s {olive}%N {lightgreen}turns to be a smart boy and answered their question!", THIS_MODE_INFO.tag, client);
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "MathGame_AnsweredSelf");
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "MathGame_Answered", client);
 		g_bMathGameHasQuestion[client] = false;
 		g_iMathGameAnswer[client] = 0;
-		return Plugin_Stop;
+		result = Plugin_Stop;
+
+		MathGame_Reward(client);
+	}
+}
+
+void MathGame_Reward(int client)
+{
+	if (g_iMathGame_Reward == MATHGAME_REWARD_NONE || !IsPlayerAlive(client))
+		return;
+
+	if (g_iMathGame_Reward == MATHGAME_REWARD_HE && ZR_IsClientHuman(client))
+	{
+		GivePlayerItem(client, "weapon_hegrenade");
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "MathGame_RewardHE");
+		return;
 	}
 
-	return Plugin_Continue;
+	// The zombies get health instead of an HE grenade
+	int heal = g_iMathGame_Reward == MATHGAME_REWARD_HP25 ? 25 : 50;
+	SetEntityHealth(client, GetClientHealth(client) + heal);
+	CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "MathGame_RewardHP", heal);
 }
 
 void MathGame_Ask()
 {
 	int level = GetRandomInt(0, 2);
 
-	static const char levels[][] = { "Easy", "Medium", "Hard" };
+	static const char levels[][] = { "MathGame_LevelEasy", "MathGame_LevelMedium", "MathGame_LevelHard" };
 
 	int time = RoundToNearest(g_fMathGame_TimerIntervals[level]);
-	CPrintToChatAll("%s Alright gentlemen, Each player will now receive a math question to answer, You have got only {olive}%d seconds", THIS_MODE_INFO.tag, time);
-	CPrintToChatAll("%s Question Level: {olive}%s", THIS_MODE_INFO.tag, levels[level]);
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "MathGame_Ask", time);
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, levels[level]);
 
-	if (g_bMathGame_IncludeZombies)
-		CPrintToChatAll("%s Zombies will have {olive}%d maximum tries {lightgreen}to survive or they will be stuck on spec!", THIS_MODE_INFO.tag, g_iMathGame_MaxTries);
+	if (g_bMathGame_Same)
+		MathGame_MakeQuestion(level, g_iMathGameSharedNumbers, g_sMathGameSharedOper);
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i) || IsFakeClient(i) || !IsPlayerAlive(i))
 			continue;
 
-		if (ZR_IsClientHuman(i) || (g_bMathGame_IncludeZombies && ZR_IsClientZombie(i)))
+		// Humans only: the zombies don't play
+		if (ZR_IsClientHuman(i))
 			MathGame_SendQuestion(i, level);
 	}
 
@@ -342,6 +364,30 @@ void MathGame_SendQuestion(int client, int level)
 	char oper[2];
 	int numbers[2];
 
+	if (g_bMathGame_Same)
+	{
+		numbers = g_iMathGameSharedNumbers;
+		oper = g_sMathGameSharedOper;
+	}
+	else
+		MathGame_MakeQuestion(level, numbers, oper);
+
+	int answer;
+	switch (oper[0])
+	{
+		case '+': answer = numbers[0] + numbers[1];
+		case '-': answer = numbers[0] - numbers[1];
+		default: answer = numbers[0] * numbers[1];
+	}
+
+	g_iMathGameAnswer[client] = answer;
+	FormatEx(g_sMathGameQuestion[client], sizeof(g_sMathGameQuestion[]), "%d %s %d", numbers[0], oper, numbers[1]);
+
+	CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "MathGame_Question", numbers[0], oper, numbers[1]);
+}
+
+void MathGame_MakeQuestion(int level, int numbers[2], char oper[2])
+{
 	int min, max;
 
 	if (level == 0 || level == 1)
@@ -359,19 +405,6 @@ void MathGame_SendQuestion(int client, int level)
 		numbers[1] = GetRandomInt(0, 9);
 		oper = "*";
 	}
-
-	int answer;
-	switch (oper[0])
-	{
-		case '+': answer = numbers[0] + numbers[1];
-		case '-': answer = numbers[0] - numbers[1];
-		default: answer = numbers[0] * numbers[1];
-	}
-
-	g_iMathGameAnswer[client] = answer;
-	FormatEx(g_sMathGameQuestion[client], sizeof(g_sMathGameQuestion[]), "%d %s %d", numbers[0], oper, numbers[1]);
-
-	CPrintToChat(client, "%s What is [ {white}%d {olive}%s {white}%d {lightgreen}]?", THIS_MODE_INFO.tag, numbers[0], oper, numbers[1]);
 }
 
 Action MathGame_Timer(Handle timer, int level)
@@ -386,7 +419,7 @@ Action MathGame_Timer(Handle timer, int level)
 
 	delete g_hMathGameTimerRepeat;
 
-	CPrintToChatAll("%s Time is Up! Players who failed to answer will now be punished!", THIS_MODE_INFO.tag);
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "MathGame_TimeUp");
 
 	float damage = g_fMathGame_Damages[level];
 
@@ -394,25 +427,16 @@ Action MathGame_Timer(Handle timer, int level)
 	{
 		if (g_bMathGameHasQuestion[i])
 		{
-			if (ZR_IsClientHuman(i))
-			{
-				CPrintToChatAll("%s {olive}%N {lightgreen}has been damaged for not answering their math question!", THIS_MODE_INFO.tag, i);
-				SDKHooks_TakeDamage(i, 0, 0, damage);
-			}
-			else
-			{
-				if (!g_bMathGame_IncludeZombies)
-					continue;
+			// Left or died while thinking
+			if (!IsClientInGame(i) || !IsPlayerAlive(i))
+				continue;
 
-				g_iMathGameFailedAnswers[i]++;
-				if (g_iMathGameFailedAnswers[i] >= g_iMathGame_MaxTries)
-				{
-					ForcePlayerSuicide(i);
-					CPrintToChat(i, "%s You will not be able to respawn for failing to answer math questions {olive}%d in a row", THIS_MODE_INFO.tag, g_iMathGame_MaxTries);
-					g_bMathGameDisableRespawn[i] = true;
-					g_iMathGameFailedAnswers[i] = 0;
-				}
-			}
+			// Got infected while thinking: no damage for a zombie
+			if (!ZR_IsClientHuman(i))
+				continue;
+
+			CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "MathGame_Damaged", i);
+			SDKHooks_TakeDamage(i, 0, 0, damage);
 		}
 	}
 
@@ -436,8 +460,7 @@ Action MathGame_TimerDelay(Handle timer)
 
 Action MathGame_TimerRepeat(Handle timer, int time)
 {
-	char message[128];
-	FormatEx(message, sizeof(message), "[MathGame] Time Left: %ds\n", time - g_iMathGameTime - 2);
+	int left = time - g_iMathGameTime - 2;
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
@@ -445,12 +468,12 @@ Action MathGame_TimerRepeat(Handle timer, int time)
 			continue;
 
 		char thisMsg[256];
-		strcopy(thisMsg, sizeof(thisMsg), message);
+		FormatEx(thisMsg, sizeof(thisMsg), "[MathGame] %T\n", "MathGame_HudTimeLeft", i, left);
 
 		if (g_bMathGameHasQuestion[i])
-			FormatEx(thisMsg, sizeof(thisMsg), "%s\n[ %s ]", thisMsg, g_sMathGameQuestion[i]);
+			Format(thisMsg, sizeof(thisMsg), "%s\n[ %s ]", thisMsg, g_sMathGameQuestion[i]);
 
-		SendHudText(i, thisMsg);
+		SendHudText(i, thisMsg, _, _, HUD_Y_MATHGAME, g_hMathGame_Hud);
 	}
 
 	g_iMathGameTime++;
@@ -464,9 +487,11 @@ public Action Cmd_MathGameSettings(int client, int args)
 
 	Menu menu = new Menu(Menu_MathGameSettings);
 
-	menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
+	menu.SetTitle("%T", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name);
 
-	menu.AddItem(NULL_STRING, "Show Cvars\n");
+	char buffer[64];
+	FormatEx(buffer, sizeof(buffer), "%T\n", "FunModes_ShowCvars", client);
+	menu.AddItem(NULL_STRING, buffer);
 
 	menu.ExitBackButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
@@ -502,7 +527,5 @@ void MathGame_ResetPlayers()
 	{
 		g_bMathGameHasQuestion[i] = false;
 		g_iMathGameAnswer[i] = 0;
-		g_iMathGameFailedAnswers[i] = 0;
-		g_bMathGameDisableRespawn[i] = false;
 	}
 }

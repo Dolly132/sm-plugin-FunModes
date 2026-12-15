@@ -19,7 +19,6 @@
 
 #define _FM_GunGame
 
-#include <EntWatch>
 
 #undef THIS_MODE_NAME
 #define THIS_MODE_NAME "GunGame"
@@ -40,6 +39,9 @@ static int g_iGunGameIndex = -1;
 #define GUNGAME_CONVAR_SMOKEGRENADES_COUNT  5
 #define GUNGAME_CONVAR_REWARD_SPEED         6
 #define GUNGAME_CONVAR_TOGGLE               7
+#define GUNGAME_CONVAR_SCALE                8
+#define GUNGAME_CONVAR_KEEP                 9
+#define GUNGAME_CONVAR_HUD                  10
 
 #define GUNGAME_PICKUP_COOLDOWN             60.0 // In seconds
 
@@ -78,7 +80,7 @@ enum struct GunGame_Data
     {
         this.level[0] = 0;
         this.level[1] = 0;
-        this.pickupCooldown = 0;
+        this.pickupCooldown = 0.0;
     }
 }
 
@@ -90,6 +92,11 @@ int g_iGunGame_SmokeGrenadesCount;
 float g_fGunGame_RewardSpeed;
 
 bool g_bGunGame_Enabled;
+float g_fGunGame_Scale;
+bool g_bGunGame_Keep;
+bool g_bGunGame_Hud;
+
+Handle g_hGunGame_Hud;
 
 public void OnPluginStart_GunGame()
 {
@@ -98,6 +105,7 @@ public void OnPluginStart_GunGame()
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_WEAPONS;
 
     RegAdminCmd("sm_fm_gungame", Cmd_GunGameToggle, ADMFLAG_CONVARS, "Turn GunGame Mode On/Off");
     RegAdminCmd("sm_gungame_settings", Cmd_GunGameSettings, ADMFLAG_CONVARS, "Open GunGame Sttings Menu");
@@ -160,6 +168,32 @@ public void OnPluginStart_GunGame()
     );
     THIS_MODE_INFO.cvars[GUNGAME_CONVAR_TOGGLE].HookChange(GunGame_OnConVarChange);
 
+    DECLARE_FM_CVAR(
+        GUNGAME_CONVAR_SCALE, "sm_gungame_scale",
+        "1.0", "Multiplier on the damage needed for every weapon",
+        ("0.5,0.75,1.0,1.5,2.0"), CONVAR_FLOAT
+    );
+
+    THIS_MODE_INFO.cvars[GUNGAME_CONVAR_SCALE].HookChange(GunGame_OnConVarChange);
+
+    DECLARE_FM_CVAR(
+        GUNGAME_CONVAR_KEEP, "sm_gungame_keep",
+        "0", "Keep the players weapon level between rounds (else everyone starts again each round)",
+        ("0,1"), CONVAR_BOOL
+    );
+
+    THIS_MODE_INFO.cvars[GUNGAME_CONVAR_KEEP].HookChange(GunGame_OnConVarChange);
+
+    DECLARE_FM_CVAR(
+        GUNGAME_CONVAR_HUD, "sm_gungame_hud",
+        "1", "Show the players their weapon and the damage left to the next one",
+        ("0,1"), CONVAR_BOOL
+    );
+
+    THIS_MODE_INFO.cvars[GUNGAME_CONVAR_HUD].HookChange(GunGame_OnConVarChange);
+
+    g_hGunGame_Hud = CreateModeHud();
+
     THIS_MODE_INFO.enableIndex = GUNGAME_CONVAR_TOGGLE;
 }
 
@@ -177,6 +211,9 @@ public void InitCvarsValues_GunGame()
     g_fGunGame_RewardSpeed = _FUNMODES_CVAR_GET_VALUE(modeIndex, GUNGAME_CONVAR_REWARD_SPEED, Float);
 
     g_bGunGame_Enabled = _FUNMODES_CVAR_GET_VALUE(modeIndex, GUNGAME_CONVAR_TOGGLE, Bool);
+    g_fGunGame_Scale = _FUNMODES_CVAR_GET_VALUE(modeIndex, GUNGAME_CONVAR_SCALE, Float);
+    g_bGunGame_Keep = _FUNMODES_CVAR_GET_VALUE(modeIndex, GUNGAME_CONVAR_KEEP, Bool);
+    g_bGunGame_Hud = _FUNMODES_CVAR_GET_VALUE(modeIndex, GUNGAME_CONVAR_HUD, Bool);
 }
 
 void GunGame_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue, const char[] newValue)
@@ -214,6 +251,15 @@ void GunGame_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue,
 
             g_bGunGame_Enabled = val;
         }
+
+        case GUNGAME_CONVAR_SCALE:
+            g_fGunGame_Scale = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Float);
+
+        case GUNGAME_CONVAR_KEEP:
+            g_bGunGame_Keep = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
+
+        case GUNGAME_CONVAR_HUD:
+            g_bGunGame_Hud = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
     }
 }
 
@@ -258,21 +304,25 @@ public void ZR_OnClientInfected_GunGame(int client)
         return;
 
     if (!g_bMotherZombie)
+        GunGame_StartHumans();
+}
+
+/* Gives every human their first GunGame weapon */
+void GunGame_StartHumans()
+{
+    for (int i = 1; i <= MaxClients; i++)
     {
-        for (int i = 1; i <= MaxClients; i++)
-        {
-            if (!IsClientInGame(i) || !IsPlayerAlive(i) || !ZR_IsClientHuman(i))
-                continue;
+        if (!IsClientInGame(i) || !IsPlayerAlive(i) || !ZR_IsClientHuman(i))
+            continue;
 
-            if (EntWatch_HasSpecialItem(i))
-                continue;
+        if (EW_ClientHasItem(i))
+            continue;
 
-            GunGame_ResetHuman(i);
-        }
-
-        CPrintToChatAll("%s Your weapon will be upgraded when you reach the required damage for each weapon type!", THIS_MODE_INFO.tag);
-        CPrintToChatAll("%s Type {olive}!gungame {lightgreen}if you lost your weapons!", THIS_MODE_INFO.tag);
+        GunGame_StartHuman(i);
     }
+
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "GunGame_Info");
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "GunGame_InfoCommand");
 }
 
 public void Event_RoundEnd_GunGame()
@@ -301,7 +351,7 @@ Action Timer_GunGame_CheckPlayerSpawn(Handle timer, int userid)
     if (!IsPlayerAlive(client) || !ZR_IsClientHuman(client))
         return Plugin_Stop;
 
-    GunGame_ResetHuman(client);
+    GunGame_StartHuman(client);
     return Plugin_Stop;
 }
 
@@ -321,10 +371,10 @@ public void OnTakeDamagePost_GunGame(int victim, int attacker, float damage)
     if (!(1<=attacker<=MaxClients) || !IsPlayerAlive(attacker) || !IsPlayerAlive(victim) || !ZR_IsClientZombie(victim) || !ZR_IsClientHuman(attacker))
         return;
 
-    if (EntWatch_HasSpecialItem(attacker))
+    if (EW_ClientHasItem(attacker))
         return;
 
-    int neededDamage = g_iGunGame_DamageRequired[g_GunGameData[attacker].level[0]];
+    int neededDamage = GunGame_NeededDamage(attacker);
 
     if (g_GunGameData[attacker].dealtDamage >= neededDamage)
     {
@@ -353,7 +403,7 @@ public void OnWeaponEquip_GunGame(int client, int weapon, Action &result)
     if (className[7] == 'f' && className[8] == 'l')
         return;
 
-    if (EntWatch_IsSpecialItem(weapon))
+    if (EW_IsEntityItem(weapon))
         return;
 
     if (!g_GunGameData[client].allowEquip)
@@ -363,22 +413,57 @@ public void OnWeaponEquip_GunGame(int client, int weapon, Action &result)
     }
 }
 
-public Action CS_OnBuyCommand(int client, const char[] weapon)
+public void OnBuyCommand_GunGame(int client, const char[] weapon, Action &result)
 {
     #pragma unused weapon
-    if (!THIS_MODE_INFO.isOn)
-        return Plugin_Continue;
-
-    if (EntWatch_HasSpecialItem(client))
-        return Plugin_Continue;
+    if (EW_ClientHasItem(client))
+        return;
 
     if (!g_GunGameData[client].allowEquip)
     {
-        CPrintToChat(client, "%s You cannot buy/equip weapons during GunGame Escape Mode", THIS_MODE_INFO.tag);
-        return Plugin_Stop;
+        CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_NoBuy");
+        result = Plugin_Stop;
+    }
+}
+
+int GunGame_NeededDamage(int client)
+{
+    return RoundToNearest(float(g_iGunGame_DamageRequired[g_GunGameData[client].level[0]]) * g_fGunGame_Scale);
+}
+
+/* A human starts the round: back to the first weapon, or the weapon they had (sm_gungame_keep) */
+void GunGame_StartHuman(int client)
+{
+    if (!g_bGunGame_Keep)
+    {
+        GunGame_ResetHuman(client);
+        return;
     }
 
-    return Plugin_Continue;
+    int weaponType = g_GunGameData[client].level[0];
+    GunGame_EquipWeapon(client, g_GunGameWeaponsList[weaponType][g_GunGameData[client].level[1]], weaponType > 0);
+}
+
+/* The weapon and the damage left to the next one */
+public void OnTick_GunGame()
+{
+    if (!g_bGunGame_Hud || !g_bMotherZombie)
+        return;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsClientInGame(i) || IsFakeClient(i) || !IsPlayerAlive(i) || !ZR_IsClientHuman(i))
+            continue;
+
+        int weaponType = g_GunGameData[i].level[0];
+        int needed = GunGame_NeededDamage(i);
+        int left = needed - g_GunGameData[i].dealtDamage;
+        if (left < 0)
+            left = 0;
+
+        SetHudTextParams(-1.0, HUD_Y_GUNGAME, 1.1, 192, 128, 255, 255, 0, 0.0, 0.0, 0.0);
+        ShowModeHud(i, g_hGunGame_Hud, "%T", "GunGame_Hud", i, g_GunGameWeaponsList[weaponType][g_GunGameData[i].level[1]][7], left);
+    }
 }
 
 public void GunGame_ResetHuman(int client)
@@ -394,13 +479,19 @@ public Action Cmd_GunGameToggle(int client, int args)
 {
     if (!g_bGunGame_Enabled)
     {
-        CReplyToCommand(client, "%s GunGame Mode is currently Disabled", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
         return Plugin_Handled;
     }
 
     CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+    THIS_MODE_INFO.byRoulette = false;
 
-    CPrintToChatAll("%s GunGame Mode is now %s!", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "On" : "Off");
+    // Both lock the weapons, they can't run together
+    int randomWeapons = FunModes_FindMode("RandomWeapons");
+    if (THIS_MODE_INFO.isOn && randomWeapons != -1 && g_ModesInfo[randomWeapons].isOn)
+        FunModes_SetModeState(randomWeapons, false);
+
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff", THIS_MODE_INFO.name);
 
     static bool cvarsValues[2];
 
@@ -421,7 +512,9 @@ public Action Cmd_GunGameToggle(int client, int args)
                 GunGame_GiveReward(i, REWARD_NONE);
         }
 
-        FunModes_RestartRound();
+        // No round restart: turned on after the first infection, the humans get their first weapon now
+        if (g_bMotherZombie && !g_bRoundEnd)
+            GunGame_StartHumans();
 
         ConVar cvar = FindConVar("zr_weapons_zmarket_rebuy");
         if (cvar != null)
@@ -466,8 +559,11 @@ public Action Cmd_GunGameSettings(int client, int args)
 
     Menu menu = new Menu(Menu_GunGameSettings);
 
-    menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
-    menu.AddItem(NULL_STRING, "Show Cvars\n");
+    menu.SetTitle("%T", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name);
+
+    char buffer[128];
+    FormatEx(buffer, sizeof(buffer), "%T\n", "FunModes_ShowCvars", client);
+    menu.AddItem(NULL_STRING, buffer);
 
     menu.ExitBackButton = true;
     menu.Display(client, MENU_TIME_FOREVER);
@@ -504,27 +600,27 @@ Action Cmd_GunGame(int client, int args)
 
     if (!THIS_MODE_INFO.isOn)
     {
-        CReplyToCommand(client, "%s GunGame is currently Off!", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_Off");
         return Plugin_Handled;
     }
 
     if (!IsPlayerAlive(client) || !ZR_IsClientHuman(client))
     {
-        CReplyToCommand(client, "%s You have to be an alive human to use this command!", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_AliveHuman");
         return Plugin_Handled;
     }
 
     float currentTime = GetGameTime();
     if (currentTime < g_GunGameData[client].pickupCooldown)
     {
-        CReplyToCommand(client, "%s Please wait %.0f seconds until you can use this command again.", THIS_MODE_INFO.tag,
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_Wait",
                         g_GunGameData[client].pickupCooldown - currentTime);
         return Plugin_Handled;
     }
 
     g_GunGameData[client].pickupCooldown = currentTime + GUNGAME_PICKUP_COOLDOWN;
 
-    if (EntWatch_HasSpecialItem(client))
+    if (EW_ClientHasItem(client))
     {
         static const char weapons[][] = { "weapon_p90", "weapon_tmp", "weapon_ak47", "weapon_m4a1" };
         GunGame_EquipWeapon(client, weapons[GetRandomInt(0, sizeof(weapons)-1)], true);
@@ -642,10 +738,14 @@ void GunGame_ShowRewardsMenu(int client)
     GunGame_GiveReward(client, REWARD_SPEED);
 
     Menu menu = new Menu(Menu_GunGame_ShowRewards);
-    menu.SetTitle("[GunGame Escape] You have completed a gungame cycle! Choose your reward!\nYou only have 60s to switch your rewards");
+    menu.SetTitle("[GunGame Escape] %T", "GunGame_RewardsTitle", client);
 
-    menu.AddItem("0", "More Speed", g_GunGameData[client].reward == REWARD_SPEED ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
-    menu.AddItem("1", "Smokegrenades (Freeze)", g_GunGameData[client].reward == REWARD_SMOKEGRENADES ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
+    char buffer[128];
+    FormatEx(buffer, sizeof(buffer), "%T", "GunGame_RewardSpeed", client);
+    menu.AddItem("0", buffer, g_GunGameData[client].reward == REWARD_SPEED ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
+    FormatEx(buffer, sizeof(buffer), "%T", "GunGame_RewardSmokes", client);
+    // No smokegrenades to give (the cvar is 0): picking them would only take the speed away
+    menu.AddItem("1", buffer, (g_GunGameData[client].reward == REWARD_SMOKEGRENADES || g_iGunGame_SmokeGrenadesCount <= 0) ? ITEMDRAW_DISABLED : ITEMDRAW_DEFAULT);
 
     menu.ExitBackButton = true;
     menu.Display(client, 60);
@@ -662,7 +762,7 @@ int Menu_GunGame_ShowRewards(Menu menu, MenuAction action, int param1, int param
         {
             if (!g_GunGameData[param1].completedCycle)
             {
-                CPrintToChat(param1, "%s You cannot pick a reward right now, Sorry :p", THIS_MODE_INFO.tag);
+                CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "GunGame_CannotPick");
                 return 0;
             }
 
@@ -693,7 +793,7 @@ void GunGame_GiveReward(int client, GunGame_Reward reward)
             g_GunGameData[client].originalSpeed = GetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue");
             SetEntPropFloat(client, Prop_Data, "m_flLaggedMovementValue", g_GunGameData[client].originalSpeed + 0.3);
 
-            CPrintToChat(client, "%s You have been granted an extra speed for finishing a gungame cycle!", THIS_MODE_INFO.tag);
+            CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_GotSpeed");
 
             delete g_GunGameData[client].rewardTimer;
             g_GunGameData[client].rewardTimer = CreateTimer(g_fGunGame_RewardSpeed, Timer_GunGameReward, GetClientUserId(client), TIMER_FLAG_NO_MAPCHANGE);
@@ -710,16 +810,23 @@ void GunGame_GiveReward(int client, GunGame_Reward reward)
             if (!IsPlayerAlive(client) || !ZR_IsClientHuman(client))
                 return;
 
-			if (!HasPlayerItem(client, "weapon_smokegrenade"))
-			{
-            	int wp = GivePlayerItem(client, "weapon_smokegrenade");
-            	EquipPlayerWeapon(client, wp);
+            int count = g_iGunGame_SmokeGrenadesCount;
+            if (count <= 0)
+                return;
+
+            // GivePlayerItem already gives one smokegrenade: count it, or the player gets one too many
+            int have = 0;
+            if (HasPlayerItem(client, "weapon_smokegrenade"))
+                have = GET_GRENADES_COUNT(client, SMOKEGRENADE);
+            else
+            {
+                int wp = GivePlayerItem(client, "weapon_smokegrenade");
+                EquipPlayerWeapon(client, wp);
             }
 
-            int count = g_iGunGame_SmokeGrenadesCount;
-            SET_GRENADES_COUNT(client, SMOKEGRENADE, GET_GRENADES_COUNT(client, SMOKEGRENADE) + count);
+            SET_GRENADES_COUNT(client, SMOKEGRENADE, have + count);
 
-            CPrintToChat(client, "%s You have been granted {olive}%d extra SMOKEGRENADES {lightgreen}for finishing a gungame cycle!", THIS_MODE_INFO.tag, count);
+            CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_GotSmokes", count);
         }
 
         default:
@@ -741,7 +848,7 @@ Action Timer_GunGameReward(Handle timer, int userid)
 
     g_GunGameData[client].rewardTimer = null;
 
-    CPrintToChat(client, "%s Sorry, your reward has ended!", THIS_MODE_INFO.tag);
+    CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "GunGame_RewardEnded");
     GunGame_GiveReward(client, REWARD_NONE);
     return Plugin_Stop;
 }

@@ -26,6 +26,8 @@ static int g_iVIPModeIndex = -1;
 #define VIPMODE_CONVAR_LASER     2
 #define VIPMODE_CONVAR_VIP_MAX   3
 #define VIPMODE_CONVAR_TOGGLE    4
+#define VIPMODE_CONVAR_REPLACE   5
+#define VIPMODE_CONVAR_HUD       6
 
 bool g_bDiedFromLaser[MAXPLAYERS + 1];
 bool g_bIsVIP[MAXPLAYERS + 1];
@@ -39,6 +41,13 @@ float g_fVIP_KillDelay;
 bool g_bVIP_LaserException;
 int g_iVIP_Max;
 bool g_bVIP_Enabled;
+bool g_bVIP_Replace;
+bool g_bVIP_Hud;
+
+Handle g_hVIP_Hud;
+
+/* The players an admin chose as VIP (Steam IDs): VIP every round until they leave the server */
+ArrayList g_aVIP_Chosen;
 
 public void OnPluginStart_VIPMode()
 {
@@ -47,9 +56,15 @@ public void OnPluginStart_VIPMode()
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_SURVIVAL;
 
 	RegAdminCmd("sm_fm_vipmode", Cmd_VIPModeToggle, ADMFLAG_CONVARS, "Turn VIPMode On/Off");
-	RegAdminCmd("sm_vipmode_setvip", Cmd_SetVIP, ADMFLAG_CONVARS, "Set a player as VIP");
+	RegAdminCmd("sm_vipmode_setvip", Cmd_SetVIP, ADMFLAG_CONVARS, "sm_vipmode_setvip <player> - VIP every round until they leave (again to undo)");
+
+	g_aVIP_Chosen = new ArrayList(ByteCountToCells(32));
+
+	// Only a real leave, not a map change (player_disconnect isn't fired on map change)
+	HookEvent("player_disconnect", Event_VIPDisconnect, EventHookMode_Pre);
 	RegConsoleCmd("sm_checkvip", Cmd_CheckVIP);
 	RegAdminCmd("sm_vipmode_settings", Cmd_VIPModeSettings, ADMFLAG_CONVARS, "Open VIPMode Settings Menu");
 
@@ -88,7 +103,23 @@ public void OnPluginStart_VIPMode()
 	);
 	THIS_MODE_INFO.cvars[VIPMODE_CONVAR_TOGGLE].HookChange(VIPMode_OnConVarChange);
 
+	DECLARE_FM_CVAR(
+		VIPMODE_CONVAR_REPLACE, "sm_vipmode_replace",
+		"0", "When all the VIPs die pick new VIPs instead of killing all the humans",
+		("0,1"), CONVAR_BOOL
+	);
+	THIS_MODE_INFO.cvars[VIPMODE_CONVAR_REPLACE].HookChange(VIPMode_OnConVarChange);
+
+	DECLARE_FM_CVAR(
+		VIPMODE_CONVAR_HUD, "sm_vipmode_hud",
+		"1", "Show the VIPs names on everyone's screen",
+		("0,1"), CONVAR_BOOL
+	);
+	THIS_MODE_INFO.cvars[VIPMODE_CONVAR_HUD].HookChange(VIPMode_OnConVarChange);
+
 	THIS_MODE_INFO.enableIndex = VIPMODE_CONVAR_TOGGLE;
+
+	g_hVIP_Hud = CreateModeHud();
 }
 
 public void InitCvarsValues_VIPMode()
@@ -100,6 +131,8 @@ public void InitCvarsValues_VIPMode()
 	g_bVIP_LaserException = _FUNMODES_CVAR_GET_VALUE(modeIndex, VIPMODE_CONVAR_LASER, Bool);
 	g_iVIP_Max = _FUNMODES_CVAR_GET_VALUE(modeIndex, VIPMODE_CONVAR_VIP_MAX, Int);
 	g_bVIP_Enabled = _FUNMODES_CVAR_GET_VALUE(modeIndex, VIPMODE_CONVAR_TOGGLE, Bool);
+	g_bVIP_Replace = _FUNMODES_CVAR_GET_VALUE(modeIndex, VIPMODE_CONVAR_REPLACE, Bool);
+	g_bVIP_Hud = _FUNMODES_CVAR_GET_VALUE(modeIndex, VIPMODE_CONVAR_HUD, Bool);
 }
 
 void VIPMode_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue, const char[] newValue)
@@ -126,6 +159,12 @@ void VIPMode_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue,
 
 			g_bVIP_Enabled = val;
 		}
+
+		case VIPMODE_CONVAR_REPLACE:
+			g_bVIP_Replace = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
+
+		case VIPMODE_CONVAR_HUD:
+			g_bVIP_Hud = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
 	}
 }
 
@@ -157,10 +196,11 @@ public void OnClientPutInServer_VIPMode(int client)
 public void OnClientDisconnect_VIPMode(int client)
 {
 	delete g_hVIPBeaconTimer[client];
-	
-	if (!THIS_MODE_INFO.isOn)
+
+	// Plugin unload: no "VIP left" messages, new VIPs or slay timers
+	if (!THIS_MODE_INFO.isOn || g_bUnloading)
 		return;
-	
+
 	if (!g_bIsVIP[client])
 		return;
 	
@@ -184,6 +224,52 @@ public void Event_RoundStart_VIPMode()
 
 	delete g_hVIPRoundStartTimer;
 	g_hVIPRoundStartTimer = CreateTimer(g_fVIP_Timer, VIPRoundStart_Timer, _, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public void ZR_OnClientInfected_VIPMode(int client)
+{
+	if (!THIS_MODE_INFO.isOn || !g_bIsVIP[client])
+		return;
+
+	// Becoming a mother zombie isn't the humans' fault: another VIP takes over
+	if (g_bInfectionIsMother)
+	{
+		RemoveClientVIP(client, false, "VIPMode_VIPMother");
+		VIP_PickRandom();
+		return;
+	}
+
+	RemoveClientVIP(client, true, "VIPMode_VIPInfected");
+}
+
+/* The VIPs' names on everyone's screen */
+public void OnTick_VIPMode()
+{
+	if (!g_bVIP_Hud || !GetCurrentVIPsCount())
+		return;
+
+	char names[160];
+	int count;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!g_bIsVIP[i] || !IsClientInGame(i))
+			continue;
+
+		Format(names, sizeof(names), "%s%s%N", names, count ? ", " : "", i);
+		count++;
+	}
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsFakeClient(i))
+			continue;
+
+		SetHudTextParams(-1.0, HUD_Y_VIP, 1.1, 255, 215, 0, 255, 0, 0.0, 0.0, 0.0);
+		if (g_bIsVIP[i] && IsPlayerAlive(i))
+			ShowModeHud(i, g_hVIP_Hud, "%T", "VIPMode_HudYou", i);
+		else
+			ShowModeHud(i, g_hVIP_Hud, "%T", count > 1 ? "VIPMode_HudVIPs" : "VIPMode_HudVIP", i, names);
+	}
 }
 
 public void Event_PlayerTeam_VIPMode(Event event)
@@ -210,7 +296,7 @@ public void Event_PlayerDeath_VIPMode(int client)
 
 	if (g_bDiedFromLaser[client])
 	{
-		CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "VIPMode_VIPDeathLaser", client, client);
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_VIPDeathLaser", client);
 		RemoveClientVIP(client, false);
 		g_bDiedFromLaser[client] = false;
 		return;
@@ -219,7 +305,7 @@ public void Event_PlayerDeath_VIPMode(int client)
 	RemoveClientVIP(client, true, "VIPMode_VIPDeath");
 }
 
-public void OnTakeDamage_VIPMode(int victim, int attacker, float damage, Action &result)
+public void OnTakeDamage_VIPMode(int victim, int &attacker, float &damage, Action &result)
 {
 	#pragma unused result
 
@@ -265,13 +351,14 @@ public Action Cmd_VIPModeToggle(int client, int args)
 {
 	if (!g_bVIP_Enabled)
 	{
-		CReplyToCommand(client, "%s VIPMode is currently Disabled", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+	THIS_MODE_INFO.byRoulette = false;
 
-	CPrintToChatAll("%s VIPMode is now %s!", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "On" : "Off");
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "VIPMode_Enabled" : "VIPMode_Disabled");
 
 	if (THIS_MODE_INFO.isOn)
 	{
@@ -292,6 +379,16 @@ public Action Cmd_VIPModeToggle(int client, int args)
 		delete g_hVIPBeaconTimer[i];
 	}
 
+	// Turned on during a round: the VIPs come this round too, not only from the next round start.
+	// Zombies already out -> picked now, else after the usual VIP timer
+	if (THIS_MODE_INFO.isOn && g_bRoundLive && !g_bRoundEnd)
+	{
+		if (g_bZombiesSeen)
+			VIP_PickVIPs();
+		else
+			g_hVIPRoundStartTimer = CreateTimer(g_fVIP_Timer, VIPRoundStart_Timer, _, TIMER_FLAG_NO_MAPCHANGE);
+	}
+
 	return Plugin_Handled;
 }
 
@@ -302,10 +399,58 @@ Action VIPRoundStart_Timer(Handle timer)
 	if (!THIS_MODE_INFO.isOn)
 		return Plugin_Stop;
 
-	for (int i = 0; i < g_iVIP_Max; i++)
-		VIP_PickRandom();
-
+	VIP_PickVIPs();
 	return Plugin_Stop;
+}
+
+/* The chosen VIPs who are alive humans, then random humans until there are as many VIPs as the max */
+void VIP_PickVIPs()
+{
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!g_bIsVIP[i] && IsHumanAlive(i) && VIP_IsChosen(i))
+			VIP_Make(i);
+	}
+
+	while (GetCurrentVIPsCount() < g_iVIP_Max && VIP_PickRandom()) {}
+}
+
+bool VIP_IsChosen(int client)
+{
+	return ChosenListHas(g_aVIP_Chosen, client);
+}
+
+/* Chooses the player as VIP (every round until they leave), or un-chooses them. Returns true when now chosen */
+bool VIP_ToggleChosen(int admin, int target)
+{
+	if (!ChosenListToggle(g_aVIP_Chosen, target))
+	{
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_NoLongerChosen", target);
+		LogAction(admin, target, "\"%L\" removed \"%L\" from the chosen VIPs", admin, target);
+		return false;
+	}
+
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_Chosen", target);
+	LogAction(admin, target, "\"%L\" chose \"%L\" as VIP", admin, target);
+
+	// Already in a round: VIP right now
+	if (THIS_MODE_INFO.isOn && g_bRoundLive && !g_bIsVIP[target] && IsHumanAlive(target))
+		VIP_Make(target);
+
+	return true;
+}
+
+void Event_VIPDisconnect(Event event, const char[] name, bool dontBroadcast)
+{
+	int client = GetClientOfUserId(event.GetInt("userid"));
+	if (client)
+		ChosenListForget(g_aVIP_Chosen, client);
+}
+
+/* The VIPs (and the chosen VIPs) are never picked as mother zombie (asked by ZR_OnClientMotherZombieEligible) */
+bool VIPMode_BlocksMother(int client)
+{
+	return THIS_MODE_INFO.isOn && (g_bIsVIP[client] || VIP_IsChosen(client));
 }
 
 void RemoveClientVIP(int client, bool kill, const char[] translation = "")
@@ -313,8 +458,15 @@ void RemoveClientVIP(int client, bool kill, const char[] translation = "")
 	g_bIsVIP[client] = false;
 	delete g_hVIPBeaconTimer[client];
 	
-	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, translation, client);
+	if (translation[0])
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, translation, client);
 	
+	if (kill && GetCurrentVIPsCount() == 0 && g_bVIP_Replace)
+	{
+		VIP_PickVIPs();
+		return;
+	}
+
 	if (kill && GetCurrentVIPsCount() == 0)
 	{
 		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_KillAll", RoundToNearest(g_fVIP_KillDelay));
@@ -324,14 +476,15 @@ void RemoveClientVIP(int client, bool kill, const char[] translation = "")
 	}
 }
 
-void VIP_PickRandom()
+/* A random living human who isn't a VIP yet becomes one, false if there is nobody left */
+bool VIP_PickRandom()
 {
 	int players[MAXPLAYERS + 1];
 	int count;
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!IsClientInGame(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_CT || g_bIsVIP[i])
+		if (!IsHumanAlive(i) || g_bIsVIP[i])
 			continue;
 
 		players[count] = i;
@@ -339,10 +492,14 @@ void VIP_PickRandom()
 	}
 
 	if (!count)
-		return;
+		return false;
 
-	int client = players[GetRandomInt(0, count - 1)];
+	VIP_Make(players[GetRandomInt(0, count - 1)]);
+	return true;
+}
 
+void VIP_Make(int client)
+{
 	g_bIsVIP[client] = true;
 
 	delete g_hVIPBeaconTimer[client];
@@ -353,7 +510,7 @@ void VIP_PickRandom()
 		TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
 	);
 
-	CPrintToChatAll("%s %N is VIP!", THIS_MODE_INFO.tag, client);
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_IsVIP", client);
 }
 
 Action VIP_BeaconTimer(Handle timer, int userid)
@@ -411,22 +568,10 @@ public Action Cmd_SetVIP(int client, int args)
 	GetCmdArg(1, arg, sizeof(arg));
 
 	int target = FindTarget(client, arg, false, false);
-
-	if (target < 1 || !IsPlayerAlive(target) || ZR_IsClientZombie(target))
+	if (target < 1)
 		return Plugin_Handled;
 
-	g_bIsVIP[target] = true;
-
-	delete g_hVIPBeaconTimer[target];
-	g_hVIPBeaconTimer[target] = CreateTimer(
-		1.0,
-		VIP_BeaconTimer,
-		GetClientUserId(target),
-		TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE
-	);
-
-	CPrintToChatAll("%s %N has been set as VIP!", THIS_MODE_INFO.tag, target);
-
+	VIP_ToggleChosen(client, target);
 	return Plugin_Handled;
 }
 
@@ -439,12 +584,12 @@ public Action Cmd_CheckVIP(int client, int args)
 		if (!g_bIsVIP[i])
 			continue;
 
-		CReplyToCommand(client, "%s VIP: %N", THIS_MODE_INFO.tag, i);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "VIPMode_CheckVIP", i);
 		found = true;
 	}
 
 	if (!found)
-		CReplyToCommand(client, "%s no VIP", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "VIPMode_NoVIP");
 
 	return Plugin_Handled;
 }
@@ -456,13 +601,80 @@ public Action Cmd_VIPModeSettings(int client, int args)
 
 	Menu menu = new Menu(Menu_VIPModeSettings);
 
-	menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
-	menu.AddItem(NULL_STRING, "Show Cvars\n");
+	menu.SetTitle("%T\n%T\n ", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name, "VIPMode_SettingsInfo", client);
+
+	char line[128];
+	FormatEx(line, sizeof(line), "%T", "VIPMode_MenuChoose", client);
+	menu.AddItem("pick", line);
+
+	FormatEx(line, sizeof(line), "%T", "VIPMode_MenuClearChosen", client, g_aVIP_Chosen.Length);
+	menu.AddItem("clear", line, g_aVIP_Chosen.Length ? ITEMDRAW_DEFAULT : ITEMDRAW_DISABLED);
+
+	FormatEx(line, sizeof(line), "%T", "FunModes_ShowCvars", client);
+	menu.AddItem("cvars", line);
 
 	menu.ExitBackButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
 
 	return Plugin_Handled;
+}
+
+void VIP_ChooseMenu(int client)
+{
+	Menu menu = new Menu(Menu_VIPChoose);
+	menu.SetTitle("%T\n ", "VIPMode_ChooseTitle", client);
+
+	char info[12], line[128], chosen[32];
+	FormatEx(chosen, sizeof(chosen), " %T", "FunModes_TagChosen", client);
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientInGame(i) || IsClientSourceTV(i))
+			continue;
+
+		IntToString(GetClientUserId(i), info, sizeof(info));
+		FormatEx(line, sizeof(line), "%N%s%s", i, VIP_IsChosen(i) ? chosen : "", g_bIsVIP[i] ? " [VIP]" : "");
+		menu.AddItem(info, line);
+	}
+
+	if (!menu.ItemCount)
+	{
+		FormatEx(line, sizeof(line), "%T", "FunModes_NobodyOnServer", client);
+		menu.AddItem("", line, ITEMDRAW_DISABLED);
+	}
+
+	menu.ExitBackButton = true;
+	menu.Display(client, MENU_TIME_FOREVER);
+}
+
+int Menu_VIPChoose(Menu menu, MenuAction action, int param1, int param2)
+{
+	switch (action)
+	{
+		case MenuAction_End:
+			delete menu;
+
+		case MenuAction_Cancel:
+		{
+			if (param2 == MenuCancel_ExitBack)
+				Cmd_VIPModeSettings(param1, 0);
+		}
+
+		case MenuAction_Select:
+		{
+			char info[12];
+			menu.GetItem(param2, info, sizeof(info));
+
+			int target = GetClientOfUserId(StringToInt(info));
+			if (target)
+				VIP_ToggleChosen(param1, target);
+			else
+				CPrintToChat(param1, "%s %t", THIS_MODE_INFO.tag, "FunModes_PlayerLeft");
+
+			VIP_ChooseMenu(param1);
+		}
+	}
+
+	return 0;
 }
 
 int Menu_VIPModeSettings(Menu menu, MenuAction action, int param1, int param2)
@@ -480,7 +692,20 @@ int Menu_VIPModeSettings(Menu menu, MenuAction action, int param1, int param2)
 
 		case MenuAction_Select:
 		{
-			ShowCvarsInfo(param1, THIS_MODE_INFO);
+			char info[8];
+			menu.GetItem(param2, info, sizeof(info));
+
+			if (strcmp(info, "pick") == 0)
+				VIP_ChooseMenu(param1);
+			else if (strcmp(info, "clear") == 0)
+			{
+				g_aVIP_Chosen.Clear();
+				CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "VIPMode_ChosenCleared");
+				LogAction(param1, -1, "\"%L\" cleared the chosen VIPs", param1);
+				Cmd_VIPModeSettings(param1, 0);
+			}
+			else
+				ShowCvarsInfo(param1, THIS_MODE_INFO);
 		}
 	}
 

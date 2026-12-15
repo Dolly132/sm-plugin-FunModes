@@ -36,6 +36,7 @@ static int g_iChaosWeaponsIndex = -1;
 #define CHAOSWEAPONS_CONVAR_TOGGLE 			3
 
 Handle g_hChaosWeaponsTimer;
+Handle g_hChaos_Hud;               // this mode's own text slot
 
 char g_sChaosWeaponCurrent[32];
 
@@ -65,9 +66,11 @@ public void OnPluginStart_ChaosWeapons()
 {
 	// Important, this must be first before filling any other mode info!
 	FUNMODES_REGISTER_MODE()
+	g_hChaos_Hud = CreateModeHud();
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_WEAPONS;
 	
 	/* COMMANDS */
 	/* THESE ARE THE STANDARD COMMANDS THAT ALL MODES SHOULD HAVE */
@@ -163,19 +166,20 @@ public Action Cmd_ChaosWeaponsToggle(int client, int args)
 {
 	if (!g_bChaosWeapons_Enabled)
 	{
-		CReplyToCommand(client, "%s ChaosWeapons Mode is currently Disabled", THIS_MODE_INFO.tag);
+		CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
 		return Plugin_Handled;
 	}
 
 	CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+	THIS_MODE_INFO.byRoulette = false;
 
-	CPrintToChatAll("%s ChaosWeapons Mode is now %s!", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "On" : "Off");
+	CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, THIS_MODE_INFO.isOn ? "FunModes_ModeNowOn" : "FunModes_ModeNowOff", THIS_MODE_INFO.name);
 
 	if (THIS_MODE_INFO.isOn)
 	{
 		g_hChaosWeaponsTimer = CreateTimer(g_fChaosWeapons_TimerInterval, Timer_ChaosWeapons, _, TIMER_FLAG_NO_MAPCHANGE | TIMER_REPEAT);
 		
-		CPrintToChatAll("%s a Random weapon will get normal knockback and the others will get their knockback nerfed every %.2f seconds!", THIS_MODE_INFO.tag, g_fChaosWeapons_TimerInterval);
+		CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "ChaosWeapons_Info", g_fChaosWeapons_TimerInterval);
 
 		SetAllWeaponsKnockback(g_fChaosWeapons_Knockback, _, true);
 
@@ -198,9 +202,11 @@ public Action Cmd_ChaosWeaponsSettings(int client, int args)
 
 	Menu menu = new Menu(Menu_ChaosWeaponsSettings);
 
-	menu.SetTitle("%s - Settings", THIS_MODE_INFO.name);
+	menu.SetTitle("%T", "FunModes_SettingsTitle", client, THIS_MODE_INFO.name);
 
-	menu.AddItem(NULL_STRING, "Show Cvars\n");
+	char buffer[128];
+	FormatEx(buffer, sizeof(buffer), "%T\n", "FunModes_ShowCvars", client);
+	menu.AddItem(NULL_STRING, buffer);
 
 	menu.ExitBackButton = true;
 	menu.Display(client, MENU_TIME_FOREVER);
@@ -258,19 +264,15 @@ Action Timer_ChaosWeaponsRepeat(Handle timer)
 		return Plugin_Stop;
 	}
 
-	char msg[128];
-	FormatEx
-	(
-		msg, sizeof(msg), "[ChaosWeapons] The weapon that pushes zombies will change in %d seconds!", 
-		g_iChaosWeapons_Countdown - counter
-	);
+	char msg[256];
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i))
 			continue;
 	
-		SendHudText(i, msg, _, 1);
+		FormatEx(msg, sizeof(msg), "[ChaosWeapons] %T", "ChaosWeapons_HudChange", i, g_iChaosWeapons_Countdown - counter);
+		SendHudText(i, msg, _, 1, HUD_Y_CHAOS, g_hChaos_Hud);
 	}
 
 	return Plugin_Continue;
@@ -284,19 +286,14 @@ void PickRandomWeapon()
 	SetAllWeaponsKnockback(g_fChaosWeapons_Knockback, index);
 
 	char msg[255];
-	FormatEx(
-		msg, sizeof(msg),
-		"Only the [%s] will push the zombies for the next %.0f seconds\nPress F to buy it!",
-		StrToUpper(g_ChaosWeaponsList[index]),
-		g_fChaosWeapons_TimerInterval
-	);
 
 	for (int i = 1; i <= MaxClients; i++)
 	{
 		if (!IsClientInGame(i))
 			continue;
 	
-		SendHudText(i, msg, _, 1);
+		FormatEx(msg, sizeof(msg), "%T", "ChaosWeapons_OnlyWeapon", i, StrToUpper(g_ChaosWeaponsList[index]), g_fChaosWeapons_TimerInterval);
+		SendHudText(i, msg, _, 1, HUD_Y_CHAOS, g_hChaos_Hud);
 		CPrintToChat(i, "%s %s", THIS_MODE_INFO.tag, msg);
 	}
 }
@@ -335,13 +332,9 @@ void SetAllWeaponsKnockback(float kb = 0.0, int index = -1, bool firstTime = fal
 	}
 }
 
-public void OnPlayerRunCmdPost_ChaosWeapons(int client, int buttons, int impulse)
+/* The flashlight key buys the current chaos weapon */
+public void OnFlashlight_ChaosWeapons(int client)
 {
-	#pragma unused buttons
-
-	if (!THIS_MODE_INFO.isOn)
-		return;
-
 	if (!IsPlayerAlive(client) || !ZR_IsClientHuman(client))
 		return;
 
@@ -351,40 +344,36 @@ public void OnPlayerRunCmdPost_ChaosWeapons(int client, int buttons, int impulse
 	if (currentTime <= playersTime[client])
 		return;
 
-	// https://github.com/ValveSoftware/source-sdk-2013/blob/7191ecc418e28974de8be3a863eebb16b974a7ef/src/game/server/player.cpp#L6073
-	if (impulse == 100)
-	{	
-		playersTime[client] = currentTime + 2.0;
+	playersTime[client] = currentTime + 2.0;
 
-		char curWeapon[sizeof(g_sChaosWeaponCurrent)];
-		strcopy(curWeapon, sizeof(curWeapon), g_sChaosWeaponCurrent);
+	char curWeapon[sizeof(g_sChaosWeaponCurrent)];
+	strcopy(curWeapon, sizeof(curWeapon), g_sChaosWeaponCurrent);
 
-		int weapon = 0; 
+	int weapon = 0; 
 
-		ReplaceString(curWeapon, sizeof(curWeapon), "weapon_", "");
-		int price = ZR_GetWeaponZMarketPrice(curWeapon);
+	ReplaceString(curWeapon, sizeof(curWeapon), "weapon_", "");
+	int price = ZR_GetWeaponZMarketPrice(curWeapon);
 
-		int cash = GetEntProp(client, Prop_Send, "m_iAccount");
-		if (cash < price)
-		{
-			CPrintToChat(client, "%s Insufficent fund", THIS_MODE_INFO.tag);
-			return;
-		}
-
-		weapon = GetPlayerWeaponSlot(client, CS_SLOT_PRIMARY);
-		if (IsValidEntity(weapon))
-		{
-			SDKHooks_DropWeapon(client, weapon);
-			RemoveEntity(weapon);
-		}
-
-		weapon = GivePlayerItem(client, g_sChaosWeaponCurrent);
-		if (!IsValidEntity(weapon))
-			return;
-
-		if (g_hSwitchSDKCall != null)
-			SDKCall(g_hSwitchSDKCall, client, weapon, 0);
-
-		SetEntProp(client, Prop_Send, "m_iAccount", cash - price);
+	int cash = GetEntProp(client, Prop_Send, "m_iAccount");
+	if (cash < price)
+	{
+		CPrintToChat(client, "%s %t", THIS_MODE_INFO.tag, "ChaosWeapons_NoMoney");
+		return;
 	}
+
+	weapon = GetPlayerWeaponSlot(client, CS_SLOT_PRIMARY);
+	if (IsValidEntity(weapon))
+	{
+		SDKHooks_DropWeapon(client, weapon);
+		RemoveEntity(weapon);
+	}
+
+	weapon = GivePlayerItem(client, g_sChaosWeaponCurrent);
+	if (!IsValidEntity(weapon))
+		return;
+
+	if (g_hSwitchSDKCall != null)
+		SDKCall(g_hSwitchSDKCall, client, weapon, 0);
+
+	SetEntProp(client, Prop_Send, "m_iAccount", cash - price);
 }

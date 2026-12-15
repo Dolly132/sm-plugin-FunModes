@@ -31,6 +31,10 @@ ArrayList g_aHBPlayers;
 /* Timers */
 Handle g_hRoundStart_Timer[2] = { null, ... };
 Handle g_hDamageTimer = null;
+
+/* The players an admin chose as carrier (Steam IDs): a heal beacon every round until they leave the server */
+ArrayList g_aHB_Chosen;
+Handle g_hHB_Hud;               // this mode's own text slot
 Handle g_hHealTimer = null;
 Handle g_hBeaconTimer[MAXPLAYERS + 1] = { null, ... };
 
@@ -41,6 +45,12 @@ Handle g_hBeaconTimer[MAXPLAYERS + 1] = { null, ... };
 #define HB_CONVAR_RANDOMS           4
 #define HB_CONVAR_DEFAULT_DISTANCE  5
 #define HB_CONVAR_TOGGLE            6
+#define HB_CONVAR_ON_LOST           7
+#define HB_CONVAR_SOUND             8
+
+#define HB_LOST_NOTHING 0
+#define HB_LOST_PASS    1
+#define HB_LOST_SLAY    2
 
 float g_fHB_BeaconTimer;
 float g_fHB_AlertTimer;
@@ -51,6 +61,8 @@ int g_iHB_BeaconHeal;
 int g_iHB_RandomPlayers;
 
 bool g_bHealBeacon_Enabled;
+int g_iHB_OnLost;
+bool g_bHB_Sound;
 
 enum struct BeaconPlayers
 {
@@ -90,12 +102,13 @@ BeaconPlayers g_BeaconPlayersData[MAXPLAYERS + 1];
 /* Called in OnPluginStart */
 public void OnPluginStart_HealBeacon()
 {
-	PrintToChatAll("Called HealBeacon OnPluginStart");
 	// Important, this must be first before filling any other mode info!
 	FUNMODES_REGISTER_MODE()
+	g_hHB_Hud = CreateModeHud();
 
 	THIS_MODE_INFO.name = THIS_MODE_NAME;
 	THIS_MODE_INFO.tag = "{gold}[FunModes-" ... THIS_MODE_NAME ... "]{lightgreen}";
+	THIS_MODE_INFO.category = FM_CAT_SURVIVAL;
 
     /* ADMIN COMMANDS */
     RegAdminCmd("sm_fm_healbeacon", Cmd_HealBeaconToggle, ADMFLAG_CONVARS, "Enable/Disable Healbeacon");
@@ -104,6 +117,12 @@ public void OnPluginStart_HealBeacon()
     RegAdminCmd("sm_replacebeacon", Cmd_HealBeaconReplace, ADMFLAG_BAN, "Replace an already heal beaconed player with another one");
     RegAdminCmd("sm_addnewbeacon", Cmd_HealBeaconAddNew, ADMFLAG_BAN, "Add a new heal beaconed player");
     RegAdminCmd("sm_removebeacon", Cmd_HealBeaconRemove, ADMFLAG_BAN, "Remove heal beacon player");
+    RegAdminCmd("sm_healbeacon_choose", Cmd_HealBeaconChoose, ADMFLAG_CONVARS, "sm_healbeacon_choose <player> - a heal beacon every round until they leave (again to undo)");
+
+    g_aHB_Chosen = new ArrayList(ByteCountToCells(32));
+
+    // Only a real leave, not a map change (player_disconnect isn't fired on map change)
+    HookEvent("player_disconnect", Event_HBDisconnect, EventHookMode_Pre);
     RegConsoleCmd("sm_checkdistance", Cmd_HealBeaconCheckDistance, "...");
 
     /* CONVARS */
@@ -156,6 +175,22 @@ public void OnPluginStart_HealBeacon()
     );
     THIS_MODE_INFO.cvars[HB_CONVAR_TOGGLE].HookChange(HealBeacon_OnConVarChange);
 
+    DECLARE_FM_CVAR(
+        HB_CONVAR_ON_LOST, "sm_healbeacon_on_lost",
+        "0", "When a carrier dies or gets infected [0 = the beacon is gone 1 = a random human gets it 2 = all humans are slain]",
+        ("0,1,2"), CONVAR_INT
+    );
+
+    THIS_MODE_INFO.cvars[HB_CONVAR_ON_LOST].HookChange(HealBeacon_OnConVarChange);
+
+    DECLARE_FM_CVAR(
+        HB_CONVAR_SOUND, "sm_healbeacon_sound",
+        "0", "The heal beacons beep every second",
+        ("0,1"), CONVAR_BOOL
+    );
+
+    THIS_MODE_INFO.cvars[HB_CONVAR_SOUND].HookChange(HealBeacon_OnConVarChange);
+
     THIS_MODE_INFO.enableIndex = HB_CONVAR_TOGGLE;
 }
 
@@ -171,6 +206,8 @@ public void InitCvarsValues_HealBeacon()
     g_fHB_DefaultDistance = _FUNMODES_CVAR_GET_VALUE(modeIndex, HB_CONVAR_DEFAULT_DISTANCE, Float);
 
     g_bHealBeacon_Enabled = _FUNMODES_CVAR_GET_VALUE(modeIndex, HB_CONVAR_TOGGLE, Bool);
+    g_iHB_OnLost = _FUNMODES_CVAR_GET_VALUE(modeIndex, HB_CONVAR_ON_LOST, Int);
+    g_bHB_Sound = _FUNMODES_CVAR_GET_VALUE(modeIndex, HB_CONVAR_SOUND, Bool);
 }
 
 void HealBeacon_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldValue, const char[] newValue)
@@ -203,6 +240,12 @@ void HealBeacon_OnConVarChange(int modeIndex, int cvarIndex, const char[] oldVal
 
             g_bHealBeacon_Enabled = val;
         }
+
+        case HB_CONVAR_ON_LOST:
+            g_iHB_OnLost = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Int);
+
+        case HB_CONVAR_SOUND:
+            g_bHB_Sound = _FUNMODES_CVAR_GET_VALUE(modeIndex, cvarIndex, Bool);
     }
 }
 
@@ -232,7 +275,9 @@ public void OnClientDisconnect_HealBeacon(int client)
     }
 
     RemoveBeacon(-1, client);
-    CPrintToChatAll("%s {olive}%N {lightgreen}disconnected with HealBeacon.", THIS_MODE_INFO.tag, client);
+
+    if (!g_bUnloading)
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Disconnected", client);
 }
 
 public void Event_RoundStart_HealBeacon()
@@ -258,7 +303,71 @@ public void Event_PlayerDeath_HealBeacon(int client)
         return;
 
     RemoveBeacon(-1, client);
-    CPrintToChatAll("%s {olive}%N {lightgreen}died with HealBeacon.", THIS_MODE_INFO.tag, client);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Died", client);
+    HealBeacon_CarrierLost(client);
+}
+
+public void ZR_OnClientInfected_HealBeacon(int client)
+{
+    if (!THIS_MODE_INFO.isOn || !g_BeaconPlayersData[client].hasHealBeacon)
+        return;
+
+    RemoveBeacon(-1, client);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Infected", client);
+    HealBeacon_CarrierLost(client);
+}
+
+/* A carrier fell: the beacon passes on to a random human, or every human falls (sm_healbeacon_on_lost) */
+void HealBeacon_CarrierLost(int lost)
+{
+    // The humans are already being slain (the other carriers die with them)
+    if (!g_bRoundLive)
+        return;
+
+    if (g_iHB_OnLost == HB_LOST_SLAY)
+    {
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_CarrierFallen");
+        SlayAllHumans();
+        return;
+    }
+
+    if (g_iHB_OnLost != HB_LOST_PASS)
+        return;
+
+    int clients[MAXPLAYERS + 1];
+    int count;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (i == lost || !IsHumanAlive(i) || g_BeaconPlayersData[i].hasHealBeacon)
+            continue;
+
+        clients[count++] = i;
+    }
+
+    if (!count)
+        return;
+
+    int target = clients[GetRandomInt(0, count - 1)];
+    SetHealBeaconToClient(target);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Announce", target);
+}
+
+/* A beep from every beacon each second */
+public void OnTick_HealBeacon()
+{
+    if (!g_bHB_Sound || g_aHBPlayers == null)
+        return;
+
+    for (int i = 0; i < g_aHBPlayers.Length; i++)
+    {
+        int carrier = g_aHBPlayers.Get(i);
+        if (!IsHumanAlive(carrier))
+            continue;
+
+        float pos[3];
+        GetClientAbsOrigin(carrier, pos);
+        EmitAmbientSound(Beacon_Sound, pos, carrier, SNDLEVEL_NORMAL);
+    }
 }
 
 public void Event_PlayerTeam_HealBeacon(Event event)
@@ -274,7 +383,7 @@ public void Event_PlayerTeam_HealBeacon(Event event)
     if (team == CS_TEAM_SPECTATOR || team == CS_TEAM_NONE)
     {
         RemoveBeacon(-1, client);
-        CPrintToChatAll("%s {olive}%N {lightgreen}moved to spectator team with HealBeacon.", THIS_MODE_INFO.tag, client);
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Spectator", client);
     }
 }
 
@@ -285,8 +394,7 @@ Action RoundStart_Timer(Handle timer)
     if (!THIS_MODE_INFO.isOn)
         return Plugin_Stop;
 
-    for (int i = 0; i < g_iHB_RandomPlayers; i++)
-        GetRandomPlayer();
+    HealBeacon_PickCarriers();
 
     delete g_hRoundStart_Timer[1];
     g_hRoundStart_Timer[1] = CreateTimer(1.0, RoundStart_CountTimer, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
@@ -317,7 +425,7 @@ Action RoundStart_CountTimer(Handle timer)
 
         char message[256];
         FormatEx(message, sizeof(message), "%T", "HealBeacon_Alert", i, (alertTime - g_iCounter));
-        SendHudText(i, message);
+        SendHudText(i, message, _, _, HUD_Y_HEALBEACON, g_hHB_Hud);
     }
 
     g_iCounter++;
@@ -340,7 +448,7 @@ public void GetRandomPlayer()
         clientsCount[humansCount++] = i;
     }
 
-    if (humansCount <= 0 || humansCount < g_iHB_RandomPlayers)
+    if (humansCount <= 0)
         return;
 
     int random = clientsCount[GetRandomInt(0, (humansCount - 1))];
@@ -348,7 +456,83 @@ public void GetRandomPlayer()
         return;
 
     SetHealBeaconToClient(random);
-    CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "HealBeacon_AddAnnounce", random, random);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_AddAnnounce", random);
+}
+
+/* The chosen carriers who are alive humans, then random humans until there are sm_healbeacon_randoms carriers */
+void HealBeacon_PickCarriers()
+{
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (g_BeaconPlayersData[i].hasHealBeacon || !IsHumanAlive(i) || !HealBeacon_IsChosen(i))
+            continue;
+
+        SetHealBeaconToClient(i);
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_AddAnnounce", i);
+    }
+
+    for (int tries = g_iHB_RandomPlayers; tries > 0 && g_aHBPlayers.Length < g_iHB_RandomPlayers; tries--)
+        GetRandomPlayer();
+}
+
+bool HealBeacon_IsChosen(int client)
+{
+    return ChosenListHas(g_aHB_Chosen, client);
+}
+
+/* Chooses the player as carrier (every round until they leave), or un-chooses them. Returns true when now chosen */
+bool HealBeacon_ToggleChosen(int admin, int target)
+{
+    if (!ChosenListToggle(g_aHB_Chosen, target))
+    {
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_NoLongerChosen", target);
+        LogAction(admin, target, "\"%L\" removed \"%L\" from the chosen heal beacon carriers", admin, target);
+        return false;
+    }
+
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_Chosen", target);
+    LogAction(admin, target, "\"%L\" chose \"%L\" as heal beacon carrier", admin, target);
+
+    // The beacons are already out this round: theirs comes right now
+    if (THIS_MODE_INFO.isOn && g_bRoundLive && g_aHBPlayers != null && g_hRoundStart_Timer[0] == null
+        && !g_BeaconPlayersData[target].hasHealBeacon && IsHumanAlive(target))
+    {
+        SetHealBeaconToClient(target);
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_AddAnnounce", target);
+    }
+
+    return true;
+}
+
+void Event_HBDisconnect(Event event, const char[] name, bool dontBroadcast)
+{
+    int client = GetClientOfUserId(event.GetInt("userid"));
+    if (client)
+        ChosenListForget(g_aHB_Chosen, client);
+}
+
+/* The carriers (and the chosen carriers) are never picked as mother zombie (asked by ZR_OnClientMotherZombieEligible) */
+bool HealBeacon_BlocksMother(int client)
+{
+    return THIS_MODE_INFO.isOn && (g_BeaconPlayersData[client].hasHealBeacon || HealBeacon_IsChosen(client));
+}
+
+public Action Cmd_HealBeaconChoose(int client, int args)
+{
+    if (args < 1)
+    {
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageChoose");
+        return Plugin_Handled;
+    }
+
+    char arg[64];
+    GetCmdArg(1, arg, sizeof(arg));
+
+    int target = FindTarget(client, arg, false, false);
+    if (target > 0)
+        HealBeacon_ToggleChosen(client, target);
+
+    return Plugin_Handled;
 }
 
 public void SetHealBeaconToClient(int client)
@@ -595,7 +779,7 @@ public void RemoveNeon(int client)
 public void AddNewBeacon(int client, int target)
 {
     SetHealBeaconToClient(target);
-    CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "HealBeacon_AddAnnounce", client, target);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_AnnounceAdmin", target, client);
 }
 
 public void RemoveBeacon(int client, int target)
@@ -618,7 +802,7 @@ public void RemoveBeacon(int client, int target)
 
     if (client > 0)
     {
-        CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "HealBeacon_RemoveAnnounce", client, client, target);
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_RemoveAnnounce", client, target);
         LogAction(client, target, "[FunModes-HealBeacon] \"%L\" removed HealBeacon from \"%L\"", client, target);
     }
 }
@@ -649,14 +833,14 @@ public void ReplaceBeacon(int client, int random, int target)
         int newRandom = clientsCount[GetRandomInt(0, humansCount - 1)];
         SetHealBeaconToClient(newRandom);
 
-        CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "HealBeacon_RepickAnnounce", client, client, newRandom, random);
+        CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_RepickAnnounce", client, newRandom, random);
         return;
     }
 
     RemoveBeacon(-1, random);
     SetHealBeaconToClient(target);
 
-    CPrintToChatAll("%s %T", THIS_MODE_INFO.tag, "HealBeacon_ReplaceAnnounce", client, client, target, random);
+    CPrintToChatAll("%s %t", THIS_MODE_INFO.tag, "HealBeacon_ReplaceAnnounce", client, target, random);
 }
 
 /*---------------------*/
@@ -667,7 +851,7 @@ public Action Cmd_HealBeaconToggle(int client, int args)
 {
     if (!g_bHealBeacon_Enabled)
     {
-        CReplyToCommand(client, "%s Healbeacon is currently disabled!", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "FunModes_ModeDisabled", THIS_MODE_INFO.name);
         return Plugin_Handled;
     }
 
@@ -677,10 +861,7 @@ public Action Cmd_HealBeaconToggle(int client, int args)
 
         HealBeacon_DeleteAllTimers();
 
-        if (!client)
-            ReplyToCommand(client, "%s HealBeacon Mode is now OFF!", THIS_MODE_INFO.tag);
-        else
-            CReplyToCommand(client, "%s %T", THIS_MODE_INFO.tag, "HealBeacon_Disabled", client);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_Disabled");
     }
     else
     {
@@ -692,15 +873,19 @@ public Action Cmd_HealBeaconToggle(int client, int args)
         delete g_aHBPlayers;
         g_aHBPlayers = new ArrayList(ByteCountToCells(32));
 
-        if (!client)
-            ReplyToCommand(client, "%s HealBeacon Mode is now ON!", THIS_MODE_INFO.tag);
-        else
-            CReplyToCommand(client, "%s %T", THIS_MODE_INFO.tag, "HealBeacon_Enabled", client);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_Enabled");
 
-        FunModes_RestartRound();
+        // Starts in this round, no round restart: the carriers are picked after the usual delay
+        if (g_bRoundLive && !g_bRoundEnd)
+        {
+            HealBeacon_DeleteAllTimers();
+            g_iCounter = 0;
+            g_hRoundStart_Timer[0] = CreateTimer(g_fHB_BeaconTimer, RoundStart_Timer, _, TIMER_FLAG_NO_MAPCHANGE);
+        }
     }
 
     CHANGE_MODE_INFO(THIS_MODE_INFO, isOn, !THIS_MODE_INFO.isOn, THIS_MODE_INFO.index);
+    THIS_MODE_INFO.byRoulette = false;
     return Plugin_Handled;
 }
 
@@ -723,7 +908,7 @@ Action Cmd_HealBeaconDistance(int client, int args)
 
     if (args < 2)
     {
-        CReplyToCommand(client, "%s Usage: sm_beacon_distance <healBeacon Player> <distance>", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageDistance");
         return Plugin_Handled;
     }
 
@@ -753,7 +938,7 @@ Action Cmd_HealBeaconDistance(int client, int args)
 
     g_BeaconPlayersData[target].distance = distance;
     CReplyToCommand(client, "%s %T", THIS_MODE_INFO.tag, "HealBeacon_DistanceChange", client, target, distance);
-    LogAction(client, target, "[FunModes-HealBeacon] \"%L\" changed Beacon Distance of \"%L\" to \"%d\"", client, target, distance);
+    LogAction(client, target, "[FunModes-HealBeacon] \"%L\" changed Beacon Distance of \"%L\" to \"%.2f\"", client, target, distance);
     return Plugin_Handled;
 }
 
@@ -767,7 +952,7 @@ Action Cmd_HealBeaconReplace(int client, int args)
 
     if (args < 2)
     {
-        CReplyToCommand(client, "%s Usage: sm_replacebeacon <healBeacon Player> <player>", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageReplace");
         return Plugin_Handled;
     }
 
@@ -810,7 +995,7 @@ Action Cmd_HealBeaconAddNew(int client, int args)
 
     if (args < 1)
     {
-        CReplyToCommand(client, "%s Usage: sm_addnewbeacon <player>", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageAddNew");
         return Plugin_Handled;
     }
 
@@ -845,7 +1030,7 @@ Action Cmd_HealBeaconRemove(int client, int args)
 
     if (args < 1)
     {
-        CReplyToCommand(client, "%s Usage: sm_removebeacon <player>", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageRemove");
         return Plugin_Handled;
     }
 
@@ -876,7 +1061,7 @@ Action Cmd_HealBeaconCheckDistance(int client, int args)
 
     if (args < 1)
     {
-        CReplyToCommand(client, "%s Usage: sm_checkdistance <player>", THIS_MODE_INFO.tag);
+        CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_UsageCheckDistance");
         return Plugin_Handled;
     }
 
@@ -897,7 +1082,7 @@ Action Cmd_HealBeaconCheckDistance(int client, int args)
     }
 
     float distance = GetDistanceBetween(client, target);
-    CReplyToCommand(client, "%s Distance between you and %N is: {olive}%.2f.", THIS_MODE_INFO.tag, target, distance);
+    CReplyToCommand(client, "%s %t", THIS_MODE_INFO.tag, "HealBeacon_CheckDistance", target, distance);
     return Plugin_Handled;
 }
 
